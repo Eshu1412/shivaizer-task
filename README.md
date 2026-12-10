@@ -1,5 +1,7 @@
 # Shivaizer ERP AI Copilot (Python Edition)
 
+> **Live Demo:** https://shivaizer-task.onrender.com/
+
 Multi-tenant ERP AI Copilot prototype enabling authenticated users across isolated tenants (**Acme Manufacturing / `tenant_alpha`** and **Beacon Logistics / `tenant_beta`**) to query Sales, Purchases, Vendors, and Inventory data in natural language with strict JWT tenant isolation, RBAC, prompt-injection guardrails, and `sqlglot` AST SQL validation.
 
 ## Deliverables File Map
