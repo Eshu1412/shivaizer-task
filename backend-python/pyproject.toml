@@ -18,3 +18,5 @@ ignore = ["B008"]
 
 [tool.ruff.lint.per-file-ignores]
 "app/db/sqlite_bootstrap.py" = ["E501"]
+"app/db/mysql_bootstrap.py" = ["E501"]
+"app/db/seed_data.py" = ["E501"]

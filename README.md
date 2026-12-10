@@ -88,6 +88,7 @@ The root [Dockerfile](Dockerfile), [.dockerignore](.dockerignore), and [render.y
   docker run -p 8000:8000 -e JWT_SECRET=change-me-in-production shivaizer-erp-copilot
   ```
 - **Live LLM on Render (optional)**: Set `LLM_MODE=openai_compat`, `OPENAI_BASE_URL`, `OPENAI_API_KEY`, and `OPENAI_MODEL` in Render Environment Variables.
+- **External Hosted MySQL on Render (optional)**: Set `DB_MODE=mysql`, `MYSQL_URL=mysql://<user>:<pass>@<host>:<port>/<db>`, and `MYSQL_AUTO_SEED=true` in Render Environment Variables (auto-creates control tables + isolated `alpha_*` / `beta_*` tenant tables in a single schema).
 
 ## Demo Credentials (Password: `Shivaizer@2026`)
 

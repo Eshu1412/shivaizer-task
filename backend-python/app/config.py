@@ -4,6 +4,7 @@ from __future__ import annotations
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
+from urllib.parse import parse_qsl, quote_plus, urlencode, urlsplit, urlunsplit
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -24,8 +25,13 @@ class Settings(BaseSettings):
     sqlite_data_dir: str = "./data"
     sqlite_auto_seed: bool = True
 
+    mysql_url: str = ""
+    mysql_single_db: bool = False
+    mysql_auto_seed: bool = True
     mysql_host: str = "localhost"
     mysql_port: int = 3306
+    mysql_user: str = "root"
+    mysql_password: str = ""
     mysql_root_password: str = "shivaizer_root_pw"
     mysql_control_db: str = "shivaizer_control"
     mysql_alpha_db: str = "shivaizer_tenant_alpha"
@@ -59,6 +65,30 @@ class Settings(BaseSettings):
 
     def cors_origin_list(self) -> list[str]:
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
+
+    def is_mysql_single_db(self) -> bool:
+        return bool(self.mysql_url.strip()) or self.mysql_single_db
+
+    def effective_mysql_single_db_url(self) -> str:
+        raw = self.mysql_url.strip()
+        if raw:
+            if raw.startswith("mysql://"):
+                raw = "mysql+pymysql://" + raw[len("mysql://") :]
+            elif not raw.startswith("mysql+pymysql://"):
+                raise ValueError("MYSQL_URL must start with mysql:// or mysql+pymysql://")
+            parts = urlsplit(raw)
+            query_items = dict(parse_qsl(parts.query, keep_blank_values=True))
+            query_items.setdefault("charset", "utf8mb4")
+            return urlunsplit(
+                (parts.scheme, parts.netloc, parts.path, urlencode(query_items), parts.fragment)
+            )
+
+        user = quote_plus(self.mysql_user or "root")
+        pw = quote_plus(self.mysql_password or self.mysql_root_password)
+        return (
+            f"mysql+pymysql://{user}:{pw}@{self.mysql_host}:{self.mysql_port}"
+            f"/{self.mysql_control_db}?charset=utf8mb4"
+        )
 
 
 @lru_cache(maxsize=1)
