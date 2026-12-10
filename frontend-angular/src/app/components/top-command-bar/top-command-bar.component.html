@@ -1,0 +1,70 @@
+<header class="topbar">
+  <div class="topbar-left">
+    <button
+      type="button"
+      class="icon-btn mobile-only"
+      (click)="toggleSidebar.emit()"
+      aria-label="Toggle workspace sidebar"
+      [attr.aria-expanded]="sidebarOpen()"
+      aria-controls="workspace-sidebar"
+    >
+      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+        <line x1="3" y1="6" x2="21" y2="6" />
+        <line x1="3" y1="12" x2="21" y2="12" />
+        <line x1="3" y1="18" x2="21" y2="18" />
+      </svg>
+    </button>
+
+    <div class="brand-lockup">
+      <span class="lime-logo-box" aria-hidden="true">S</span>
+      <nav class="breadcrumbs" aria-label="Session context">
+        <span class="crumb-tenant">{{ user().tenant_name }}</span>
+        <span class="crumb-sep" aria-hidden="true">/</span>
+        <span class="crumb-role">{{ user().role }}</span>
+        <span class="crumb-sep" aria-hidden="true">/</span>
+        <h1 class="crumb-page">Copilot</h1>
+      </nav>
+    </div>
+  </div>
+
+  <div class="center-pill" aria-label="Session isolation indicators">
+    <span>JWT ISOLATED</span>
+    <span class="pill-dot" aria-hidden="true"></span>
+    <span>{{ user().tenant_id }}</span>
+    <span class="pill-dot" aria-hidden="true"></span>
+    <span>{{ user().username }}</span>
+  </div>
+
+  <div class="topbar-right">
+    <span class="compact-user-pill" [title]="user().full_name + ' (' + user().tenant_id + ')'">
+      <code>{{ user().username }}</code>
+    </span>
+
+    @if (health()) {
+      <div class="system-status-tag engine-pill" [title]="'DB: ' + health()!.db_mode + ' | LLM: ' + health()!.llm_mode">
+        <span class="status-dot-static" aria-hidden="true"></span>
+        <span>{{ health()!.llm_mode === 'openai_compat' ? 'LLM LIVE' : 'MOCK MODE' }} &middot; {{ health()!.db_mode }}</span>
+      </div>
+    }
+
+    <button
+      type="button"
+      class="icon-btn"
+      (click)="toggleTheme.emit()"
+      [attr.aria-label]="darkMode() ? 'Switch to contrast light theme' : 'Switch to obsidian dark theme'"
+    >
+      @if (darkMode()) {
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <circle cx="12" cy="12" r="4" />
+          <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2" />
+        </svg>
+      } @else {
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+        </svg>
+      }
+    </button>
+
+    <button type="button" class="white-pill-btn" (click)="signOut.emit()">Sign out</button>
+  </div>
+</header>

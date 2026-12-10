@@ -1,0 +1,191 @@
+<aside class="inspector" aria-label="Execution trace, SQL, and record inspector">
+  <div class="tab-bar" role="tablist" aria-label="Execution inspector panels">
+    <button
+      id="inspector-tab-trace"
+      type="button"
+      role="tab"
+      aria-controls="inspector-panel"
+      class="tab-btn"
+      [class.active]="activeTab() === 'trace'"
+      [attr.aria-selected]="activeTab() === 'trace'"
+      (click)="switchTab('trace')"
+    >
+      Trace
+    </button>
+    <button
+      id="inspector-tab-sql"
+      type="button"
+      role="tab"
+      aria-controls="inspector-panel"
+      class="tab-btn"
+      [class.active]="activeTab() === 'sql'"
+      [attr.aria-selected]="activeTab() === 'sql'"
+      (click)="switchTab('sql')"
+    >
+      SQL
+    </button>
+    <button
+      id="inspector-tab-row"
+      type="button"
+      role="tab"
+      aria-controls="inspector-panel"
+      class="tab-btn"
+      [class.active]="activeTab() === 'row'"
+      [attr.aria-selected]="activeTab() === 'row'"
+      (click)="switchTab('row')"
+    >
+      Row
+      @if (selectedRow()) {
+        <span class="tab-dot" aria-hidden="true"></span>
+      }
+    </button>
+    @if (role() === 'ADMIN') {
+      <button
+        id="inspector-tab-audit"
+        type="button"
+        role="tab"
+        aria-controls="inspector-panel"
+        class="tab-btn"
+        [class.active]="activeTab() === 'audit'"
+        [attr.aria-selected]="activeTab() === 'audit'"
+        (click)="switchTab('audit')"
+      >
+        Audit
+      </button>
+    }
+  </div>
+
+  <div id="inspector-panel" class="tab-body" role="tabpanel" [attr.aria-labelledby]="'inspector-tab-' + activeTab()">
+    @if (activeTab() === 'trace') {
+      @if (result()) {
+        <dl class="kv-list">
+          <div>
+            <dt>Tenant Scope</dt>
+            <dd><code>{{ result()!.trace.tenant_name }} ({{ result()!.trace.tenant_id }})</code></dd>
+          </div>
+          <div>
+            <dt>Planner &amp; Tool</dt>
+            <dd><code>{{ result()!.trace.planner_mode }} &middot; {{ result()!.trace.tool_name || 'N/A' }}</code></dd>
+          </div>
+          <div>
+            <dt>Allowed Tables</dt>
+            <dd><code>{{ result()!.trace.allowed_tables.join(', ') }}</code></dd>
+          </div>
+          <div>
+            <dt>Restricted Columns</dt>
+            <dd>
+              <code>{{
+                result()!.trace.restricted_columns.length
+                  ? result()!.trace.restricted_columns.join(', ')
+                  : 'None (within tenant)'
+              }}</code>
+            </dd>
+          </div>
+          <div>
+            <dt>Spoof Header / Body</dt>
+            <dd>
+              <span [class.spoof-warn]="result()!.trace.spoof_ignored">
+                {{ result()!.trace.spoof_ignored ? 'IGNORED — JWT tenant enforced' : 'None sent' }}
+              </span>
+            </dd>
+          </div>
+        </dl>
+      } @else if (errorStatus() !== null && user()) {
+        <dl class="kv-list">
+          <div>
+            <dt>Decision</dt>
+            <dd>
+              <span class="spoof-deny">
+                {{ errorStatus() === 403 ? 'DENIED (HTTP 403)' : errorStatus() === 0 ? 'OFFLINE' : 'ERROR (HTTP ' + errorStatus() + ')' }}
+              </span>
+            </dd>
+          </div>
+          <div>
+            <dt>Tenant Scope</dt>
+            <dd><code>{{ user()!.tenant_name }} ({{ user()!.tenant_id }})</code></dd>
+          </div>
+          <div>
+            <dt>Allowed Tables ({{ role() }})</dt>
+            <dd><code>{{ fallbackAllowedTables().join(', ') }}</code></dd>
+          </div>
+          <div>
+            <dt>Restricted Columns</dt>
+            <dd>
+              <code>{{
+                fallbackRestrictedCols().length
+                  ? fallbackRestrictedCols().join(', ')
+                  : 'None (within tenant)'
+              }}</code>
+            </dd>
+          </div>
+          <div>
+            <dt>Spoof Header / Body</dt>
+            <dd>
+              <span [class.spoof-warn]="simulateSpoof()">
+                {{ simulateSpoof() ? 'Simulated — JWT tenant enforced' : 'None sent' }}
+              </span>
+            </dd>
+          </div>
+        </dl>
+      } @else {
+        <p class="empty-msg">Run a query to inspect RBAC scope and execution trace.</p>
+      }
+    } @else if (activeTab() === 'sql') {
+      @if (result()?.trace?.validated_sql) {
+        <div class="sql-header">
+          <span>Validated Read-Only AST</span>
+          <button type="button" class="copy-btn" (click)="copySql()">
+            @if (copied()) {
+              <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+                <polyline points="20 6 9 17 4 12" />
+              </svg>
+              <span>Copied</span>
+            } @else {
+              <span>Copy SQL</span>
+            }
+          </button>
+        </div>
+        <pre class="sql-pre"><code>@for (tok of sqlTokens(); track $index) {<span [class.tok-kw]="tok.kind === 'kw'" [class.tok-str]="tok.kind === 'str'">{{ tok.text }}</span>}</code></pre>
+      } @else {
+        <p class="empty-msg">No validated SQL generated yet.</p>
+      }
+    } @else if (activeTab() === 'row') {
+      @if (selectedRow() && result()) {
+        <dl class="kv-list">
+          @for (col of result()!.columns; track col) {
+            <div>
+              <dt>{{ col }}</dt>
+              <dd><code>{{ cellText(selectedRow()!, col) }}</code></dd>
+            </div>
+          }
+        </dl>
+      } @else {
+        <p class="empty-msg">Click any row in the results grid to inspect its fields.</p>
+      }
+    } @else if (activeTab() === 'audit') {
+      <div class="audit-list">
+        @if (auditLogs().length === 0) {
+          <p class="empty-msg">No audit records logged yet.</p>
+        } @else {
+          @for (log of auditLogs(); track log.id) {
+            <div class="audit-item">
+              <div class="audit-top">
+                <span class="audit-actor">
+                  <span
+                    class="dot"
+                    [class.dot-ok]="log.decision === 'ALLOWED'"
+                    [class.dot-deny]="log.decision === 'DENIED'"
+                    aria-hidden="true"
+                  ></span>
+                  <code>{{ log.username }}</code> ({{ log.role }})
+                </span>
+                <span class="audit-meta">{{ log.row_count }} rows</span>
+              </div>
+              <div class="audit-q">{{ log.question }}</div>
+            </div>
+          }
+        }
+      </div>
+    }
+  </div>
+</aside>

@@ -1,0 +1,38 @@
+<section class="strip" aria-label="Session telemetry">
+  <div class="strip-cell">
+    <span class="cell-label">Tenant Boundary</span>
+    <code class="cell-value">{{ user().tenant_id }}</code>
+  </div>
+
+  <div class="strip-cell">
+    <span class="cell-label">Allowed Tables</span>
+    <span class="cell-value num">{{ allowedDomainCount() }} / 4</span>
+  </div>
+
+  <div class="strip-cell">
+    <span class="cell-label">Rows Returned</span>
+    <span class="cell-value num">{{ result() ? result()!.trace.row_count : '—' }}</span>
+  </div>
+
+  <div class="strip-cell">
+    <span class="cell-label">Decision &amp; Latency</span>
+    <span class="cell-value status-cell">
+      @if (errorStatus() !== null) {
+        <span class="dot dot-deny" aria-hidden="true"></span>
+        @if (errorStatus() === 0) {
+          <span>OFFLINE</span>
+        } @else if (errorStatus() === 403) {
+          <span>DENIED (403)</span>
+        } @else {
+          <span>ERROR ({{ errorStatus() }})</span>
+        }
+      } @else if (result()) {
+        <span class="dot dot-ok" aria-hidden="true"></span>
+        <span class="num">{{ result()!.trace.latency_ms }} ms</span>
+      } @else {
+        <span class="dot dot-idle" aria-hidden="true"></span>
+        <span>READY</span>
+      }
+    </span>
+  </div>
+</section>

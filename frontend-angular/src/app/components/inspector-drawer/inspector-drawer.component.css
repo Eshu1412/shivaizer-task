@@ -1,0 +1,225 @@
+.inspector {
+  background: var(--bg-surface);
+  border: 1px solid var(--surface-border);
+  border-radius: var(--radius-xl);
+  overflow: hidden;
+  animation: enterInspector var(--dur-base) var(--ease-standard);
+  transition: border-color var(--dur-base) var(--ease-standard);
+}
+
+.inspector:hover {
+  border-color: var(--surface-border-hover);
+}
+
+.tab-bar {
+  display: flex;
+  border-bottom: 1px solid var(--surface-border);
+  background: var(--bg-subtle);
+  padding: 8px 12px;
+  gap: 4px;
+}
+
+.tab-btn {
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--radius-pill);
+  padding: 6px 12px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ink-secondary);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  transition:
+    color var(--dur-fast) var(--ease-standard),
+    background-color var(--dur-fast) var(--ease-standard),
+    border-color var(--dur-fast) var(--ease-standard);
+}
+
+.tab-btn:hover {
+  color: var(--ink-primary);
+}
+
+.tab-btn.active {
+  background: var(--accent-lime);
+  color: #000000;
+  border-color: var(--accent-lime);
+}
+
+.tab-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent-emerald);
+}
+
+.tab-body {
+  padding: 18px;
+}
+
+.kv-list {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.kv-list div {
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--surface-border);
+}
+
+.kv-list div:last-child {
+  padding-bottom: 0;
+  border-bottom: none;
+}
+
+.kv-list dt {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.14em;
+  color: var(--ink-readable-muted);
+  margin-bottom: 3px;
+}
+
+.kv-list dd {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--ink-primary);
+  overflow-wrap: anywhere;
+}
+
+.spoof-warn {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--spoof-ink);
+}
+
+.spoof-deny {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--status-deny);
+}
+
+.sql-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 10px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--ink-secondary);
+}
+
+.copy-btn {
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid var(--surface-border);
+  border-radius: var(--radius-pill);
+  background: var(--nav-pill-bg);
+  color: var(--ink-primary);
+  font-size: 11px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.copy-btn:hover {
+  border-color: var(--surface-border-hover);
+  color: var(--hover-lime-ink);
+  background: var(--hover-lime-bg);
+}
+
+.sql-pre {
+  margin: 0;
+  padding: 12px 14px;
+  background: var(--sql-pre-bg);
+  border: 1px solid var(--surface-border);
+  border-radius: var(--radius-sm);
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--ink-primary);
+}
+
+.tok-kw {
+  color: var(--sql-keyword);
+  font-weight: 700;
+}
+
+.tok-str {
+  color: var(--sql-string);
+}
+
+.audit-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 360px;
+  overflow-y: auto;
+}
+
+.audit-item {
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--surface-border);
+  font-size: 12px;
+}
+
+.audit-item:last-child {
+  border-bottom: none;
+}
+
+.audit-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 4px;
+}
+
+.audit-actor {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--ink-primary);
+}
+
+.dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+}
+
+.dot-ok {
+  background: var(--status-ok);
+}
+
+.dot-deny {
+  background: var(--status-deny);
+}
+
+.audit-meta {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--ink-readable-muted);
+}
+
+.audit-q {
+  color: var(--ink-secondary);
+  overflow-wrap: anywhere;
+}
+
+.empty-msg {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+}

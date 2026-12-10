@@ -1,0 +1,141 @@
+@if (showSkeleton()) {
+  <section class="grid-surface" aria-busy="true" aria-label="Loading query results">
+    <div class="grid-toolbar">
+      <div class="skel skel-title"></div>
+      <div class="skel skel-btn"></div>
+    </div>
+    <div class="skel-table">
+      @for (row of [1, 2, 3, 4, 5, 6]; track row) {
+        <div class="skel-row">
+          <div class="skel skel-cell w-md"></div>
+          <div class="skel skel-cell w-lg"></div>
+          <div class="skel skel-cell w-sm"></div>
+          <div class="skel skel-cell w-sm"></div>
+        </div>
+      }
+    </div>
+  </section>
+} @else if (result()) {
+  <section class="grid-surface" aria-live="polite">
+    <div class="summary-bar">
+      <span class="allowed-tag">ALLOWED</span>
+      <p class="summary-text">{{ result()!.summary }}</p>
+    </div>
+
+    <div class="grid-toolbar">
+      <div class="toolbar-left">
+        <h2>Results</h2>
+        <span class="row-counter">
+          {{ filteredRows().length }}<ng-container *ngIf="tableFilter()"> / {{ result()!.rows.length }}</ng-container> rows
+        </span>
+      </div>
+
+      <div class="toolbar-right">
+        <label for="row-filter-input" class="sr-only">Filter returned rows</label>
+        <input
+          id="row-filter-input"
+          type="text"
+          class="filter-input"
+          [ngModel]="tableFilter()"
+          (ngModelChange)="tableFilter.set($event)"
+          name="tableFilter"
+          placeholder="Filter rows..."
+        />
+        @if (filteredRows().length > 0) {
+          <button type="button" class="export-btn" (click)="exportCsv.emit(filteredRows())">
+            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+              <polyline points="7 10 12 15 17 10" />
+              <line x1="12" y1="15" x2="12" y2="3" />
+            </svg>
+            <span>CSV</span>
+          </button>
+        }
+      </div>
+    </div>
+
+    @if (filteredRows().length === 0) {
+      <div class="empty-filter">
+        @if (tableFilter().trim()) {
+          <p>No records match "{{ tableFilter() }}".</p>
+          <button type="button" class="clear-btn" (click)="tableFilter.set('')">Clear filter</button>
+        } @else {
+          <p>Query executed successfully and returned 0 rows.</p>
+        }
+      </div>
+    } @else {
+      <div class="table-scroll">
+        <table>
+          <thead>
+            <tr>
+              @for (col of result()!.columns; track col) {
+                <th [attr.aria-sort]="ariaSortValue(col)" [class.num-col]="isNumericCol(col)">
+                  <button type="button" class="sort-btn" (click)="toggleSort.emit(col)">
+                    <span>{{ col }}</span>
+                    @if (sortColumn() === col) {
+                      <span class="sort-arrow" aria-hidden="true">{{ sortAsc() ? '↑' : '↓' }}</span>
+                    }
+                  </button>
+                </th>
+              }
+            </tr>
+          </thead>
+          <tbody>
+            @for (row of filteredRows(); track $index) {
+              <tr
+                class="data-row"
+                tabindex="0"
+                [class.selected]="selectedRowIndex() === $index"
+                [attr.aria-selected]="selectedRowIndex() === $index"
+                [attr.aria-label]="'Inspect row ' + ($index + 1)"
+                [style.animation-delay]="$index < 10 ? ($index * 18) + 'ms' : '0ms'"
+                (click)="selectRow.emit({ index: $index, row: row })"
+                (keydown.enter)="selectRow.emit({ index: $index, row: row })"
+                (keydown.space)="$event.preventDefault(); selectRow.emit({ index: $index, row: row })"
+              >
+                @for (col of result()!.columns; track col) {
+                  <td
+                    [class.num-col]="isNumericCol(col)"
+                    [class.mono-col]="isMonoCol(col)"
+                  >
+                    @if (isStatusCol(col)) {
+                      <span class="status-cell">
+                        <span
+                          class="status-dot"
+                          [class.dot-ok]="statusTone(row[col]) === 'ok'"
+                          [class.dot-warn]="statusTone(row[col]) === 'warn'"
+                          [class.dot-deny]="statusTone(row[col]) === 'deny'"
+                          aria-hidden="true"
+                        ></span>
+                        <span>{{ cellText(row, col) }}</span>
+                      </span>
+                    } @else {
+                      {{ cellText(row, col) }}
+                    }
+                  </td>
+                }
+              </tr>
+            }
+          </tbody>
+        </table>
+      </div>
+    }
+  </section>
+} @else {
+  <section class="empty-workspace" aria-label="Starter prompts">
+    <div class="empty-header">
+      <h2>Ready to query tenant ERP records</h2>
+      <p>Enter a natural-language question above or select a permitted baseline query below.</p>
+    </div>
+
+    <div class="starter-grid">
+      @for (sample of starterQueries(); track sample.label) {
+        <button type="button" class="starter-card" (click)="runStarter.emit(sample)">
+          <span class="starter-domain">{{ sample.domain }}</span>
+          <strong class="starter-title">{{ sample.label }}</strong>
+          <span class="starter-q">{{ sample.question }}</span>
+        </button>
+      }
+    </div>
+  </section>
+}

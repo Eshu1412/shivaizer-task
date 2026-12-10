@@ -1,0 +1,43 @@
+<section class="command-wrap" aria-label="Natural language ERP query">
+  <form (ngSubmit)="onSubmit()" class="command-bar">
+    <span class="role-prefix" aria-hidden="true">{{ role() }} &gt;</span>
+    <label for="copilot-question" class="sr-only">Ask ERP Copilot</label>
+    <input
+      #queryInput
+      id="copilot-question"
+      type="text"
+      class="command-input"
+      [ngModel]="question()"
+      (ngModelChange)="question.set($event)"
+      (keydown)="onInputKeydown($event)"
+      name="question"
+      placeholder="Ask about sales orders, purchase orders, vendors, or stock levels..."
+      maxlength="1000"
+      autocomplete="off"
+    />
+    <button type="submit" class="run-btn" [disabled]="loading() || !question().trim()">
+      @if (loading()) {
+        <span class="spin" aria-hidden="true"></span>
+        <span>Running</span>
+      } @else {
+        <span>Run</span>
+        <kbd aria-hidden="true">&#8629;</kbd>
+      }
+    </button>
+  </form>
+
+  <div class="command-meta">
+    <label class="spoof-check">
+      <input
+        type="checkbox"
+        [ngModel]="simulateSpoof()"
+        (ngModelChange)="simulateSpoof.set($event)"
+        name="simulateSpoof"
+      />
+      <span>
+        Simulate tenant spoof (inject foreign <code>X-Tenant-ID</code> header &amp; payload <code>tenant_id</code>)
+      </span>
+    </label>
+    <span class="history-hint">Use <kbd>&uarr;</kbd>/<kbd>&darr;</kbd> for prompt history</span>
+  </div>
+</section>

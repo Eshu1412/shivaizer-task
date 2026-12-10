@@ -1,0 +1,31 @@
+# Secrets and local configuration
+.env
+.env.local
+
+# Gravitas session state & local agent tooling
+.gravitas/
+.agents/
+skills-lock.json
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+backend-python/data/*.db
+backend-python/data/*.db-wal
+backend-python/data/*.db-shm
+
+# Node / Angular
+frontend-angular/node_modules/
+frontend-angular/dist/
+frontend-angular/.angular/
+
+# OS / Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

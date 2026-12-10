@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: shivaizer-erp-copilot
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: DB_MODE
+        value: sqlite
+      - key: SQLITE_DATA_DIR
+        value: /app/data
+      - key: SQLITE_AUTO_SEED
+        value: "true"
+      - key: LLM_MODE
+        value: mock
+      - key: JWT_SECRET
+        generateValue: true
+      - key: CORS_ORIGINS
+        value: "*"

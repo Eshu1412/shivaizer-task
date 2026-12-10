@@ -1,0 +1,143 @@
+/* Design Tokens — Obsidian & Lime (Opaque Hairline Surfaces) */
+:root {
+  --bg-viewport: #000000;
+  --bg-obsidian: #0a0a0a;
+  --bg-shell: #0c0c0c;
+  --bg-canvas: #0a0a0a;
+  --bg-surface: #121212;
+  --bg-surface-elevated: #171717;
+  --bg-sidebar: #111111;
+  --bg-subtle: #181818;
+  --bg-hover: #1d1d1d;
+  --bg-contrast: #e5e5e5;
+
+  --surface-border: rgba(255, 255, 255, 0.1);
+  --surface-border-hover: rgba(204, 255, 0, 0.45);
+  --nav-bg: #0f0f0f;
+  --nav-pill-bg: #161616;
+  --nav-link-fg: rgba(235, 235, 235, 0.72);
+  --console-bg: #101010;
+  --table-head-bg: #161616;
+  --sql-pre-bg: #0a0a0a;
+
+  --border-hairline: rgba(255, 255, 255, 0.1);
+  --border-strong: rgba(255, 255, 255, 0.2);
+
+  --ink-primary: #ebebeb;
+  --ink-secondary: rgba(235, 235, 235, 0.65);
+  --ink-muted: rgba(235, 235, 235, 0.36);
+  --ink-readable-muted: rgba(235, 235, 235, 0.56);
+  --ink-contrast: #000000;
+
+  --accent-lime: #ccff00;
+  --accent-lime-hover: #d8ff3b;
+  --accent-emerald: #10b981;
+
+  --action-primary-bg: #ccff00;
+  --action-primary-hover: #d8ff3b;
+  --action-primary-fg: #000000;
+
+  --btn-submit-bg: #ffffff;
+  --btn-submit-fg: #000000;
+
+  --code-accent: #ccff00;
+  --metric-accent: #ccff00;
+  --hero-accent: #ccff00;
+  --role-pill-bg: rgba(204, 255, 0, 0.12);
+  --role-pill-fg: #ccff00;
+  --row-selected-bg: #1a210d;
+  --status-dot-fg: #ccff00;
+  --hover-lime-ink: #ccff00;
+  --hover-lime-bg: #1c1c1c;
+  --spoof-ink: #ccff00;
+
+  --focus-ring: #ccff00;
+
+  --status-ok: #10b981;
+  --status-ok-bg: #0c1f19;
+  --status-ok-border: rgba(16, 185, 129, 0.38);
+
+  --status-deny: #ff5c72;
+  --status-deny-bg: #241014;
+  --status-deny-border: rgba(255, 92, 114, 0.38);
+
+  --status-warn: #ccff00;
+  --status-warn-bg: #1a1f0a;
+  --status-warn-border: rgba(204, 255, 0, 0.35);
+
+  --sql-keyword: #ccff00;
+  --sql-string: #10b981;
+
+  --font-sans: 'Space Grotesk', sans-serif;
+  --font-mono: 'JetBrains Mono', monospace;
+
+  --radius-sm: 1rem;
+  --radius-md: 1.5rem;
+  --radius-lg: 2rem;
+  --radius-xl: 2.5rem;
+  --radius-pill: 9999px;
+
+  --ease-standard: cubic-bezier(0.4, 0, 0.2, 1);
+  --dur-press: 100ms;
+  --dur-fast: 160ms;
+  --dur-base: 220ms;
+}
+
+:root[data-theme='light'] {
+  --bg-viewport: #d4d4d4;
+  --bg-obsidian: #e5e5e5;
+  --bg-shell: #efefef;
+  --bg-canvas: #e5e5e5;
+  --bg-surface: #ffffff;
+  --bg-surface-elevated: #fafafa;
+  --bg-sidebar: #f7f7f7;
+  --bg-subtle: #e6e6e6;
+  --bg-hover: #dedede;
+
+  --surface-border: rgba(0, 0, 0, 0.14);
+  --surface-border-hover: rgba(0, 0, 0, 0.45);
+  --nav-bg: #efefef;
+  --nav-pill-bg: #e4e4e4;
+  --nav-link-fg: rgba(0, 0, 0, 0.72);
+  --console-bg: #ffffff;
+  --table-head-bg: #eaeaea;
+  --sql-pre-bg: #f5f5f5;
+
+  --border-hairline: rgba(0, 0, 0, 0.14);
+  --border-strong: rgba(0, 0, 0, 0.28);
+
+  --ink-primary: #000000;
+  --ink-secondary: rgba(0, 0, 0, 0.68);
+  --ink-muted: rgba(0, 0, 0, 0.42);
+  --ink-readable-muted: rgba(0, 0, 0, 0.58);
+
+  --btn-submit-bg: #000000;
+  --btn-submit-fg: #ffffff;
+
+  --code-accent: #047857;
+  --metric-accent: #000000;
+  --hero-accent: #3d4d00;
+  --role-pill-bg: #ccff00;
+  --role-pill-fg: #000000;
+  --row-selected-bg: #eef7c8;
+  --status-dot-fg: #047857;
+  --hover-lime-ink: #000000;
+  --hover-lime-bg: #ccff00;
+  --spoof-ink: #047857;
+
+  --status-ok: #047857;
+  --status-ok-bg: #ecfdf5;
+  --status-ok-border: #6ee7b7;
+
+  --status-deny: #dc2626;
+  --status-deny-bg: #fef2f2;
+  --status-deny-border: #fca5a5;
+
+  --status-warn: #b45309;
+  --status-warn-bg: #fef3c7;
+  --status-warn-border: #fcd34d;
+
+  --focus-ring: #000000;
+  --sql-keyword: #047857;
+  --sql-string: #0f766e;
+}

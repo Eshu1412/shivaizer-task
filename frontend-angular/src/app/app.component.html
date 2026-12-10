@@ -1,0 +1,104 @@
+<a href="#main-content" class="skip-link">Skip to main content</a>
+
+@if (!currentUser()) {
+  <app-login-view
+    [darkMode]="darkMode()"
+    [loading]="loginLoading()"
+    [error]="loginError()"
+    [demoAccounts]="demoAccounts"
+    (toggleTheme)="toggleTheme()"
+    (clearError)="loginError.set(null)"
+    (loginSubmit)="handleLogin($event)"
+  />
+} @else {
+  <div class="floating-shell-viewport">
+    <div class="floating-shell obsidian-grid-bg">
+      <app-top-command-bar
+        [user]="currentUser()!"
+        [health]="health()"
+        [darkMode]="darkMode()"
+        [sidebarOpen]="sidebarOpen()"
+        (toggleSidebar)="sidebarOpen.set(!sidebarOpen())"
+        (toggleTheme)="toggleTheme()"
+        (signOut)="logout()"
+      />
+
+      <div class="shell">
+        <app-workspace-sidebar
+          [user]="currentUser()!"
+          [samples]="samples()"
+          [activeQuestion]="question()"
+          [mobileOpen]="sidebarOpen()"
+          (selectPrompt)="runSample($event)"
+          (closeMobile)="sidebarOpen.set(false)"
+        />
+
+        <div class="workspace-col">
+          <main id="main-content" class="canvas">
+            <app-query-command-box
+              [role]="currentUser()!.role"
+              [loading]="queryLoading()"
+              [history]="queryHistory()"
+              [(question)]="question"
+              [(simulateSpoof)]="simulateSpoof"
+              (runQuery)="submitQuery()"
+              (clearSelection)="clearSelection()"
+            />
+
+            <app-telemetry-strip
+              [user]="currentUser()!"
+              [result]="result()"
+              [errorStatus]="queryError() ? queryError()!.status : null"
+            />
+
+            @if (queryError()) {
+              <app-denial-callout
+                [status]="queryError()!.status"
+                [message]="queryError()!.message"
+                (recover)="recoverFromDenial()"
+              />
+            }
+
+            <div class="split-pane">
+              <div class="grid-col">
+                <app-results-grid
+                  [result]="result()"
+                  [showSkeleton]="showSkeleton()"
+                  [samples]="samples()"
+                  [sortColumn]="sortColumn()"
+                  [sortAsc]="sortAsc()"
+                  [selectedRowIndex]="selectedRowIndex()"
+                  [tableFilter]="tableFilter()"
+                  (tableFilterChange)="handleFilterChange($event)"
+                  (toggleSort)="handleToggleSort($event)"
+                  (selectRow)="handleSelectRow($event)"
+                  (exportCsv)="handleExportCsv($event)"
+                  (runStarter)="runSample($event)"
+                />
+              </div>
+
+              <div class="inspector-col">
+                <app-inspector-drawer
+                  [user]="currentUser()!"
+                  [role]="currentUser()!.role"
+                  [result]="result()"
+                  [selectedRow]="selectedRow()"
+                  [auditLogs]="auditLogs()"
+                  [errorStatus]="queryError() ? queryError()!.status : null"
+                  [simulateSpoof]="simulateSpoof()"
+                  (refreshAudit)="loadAuditLogs()"
+                />
+              </div>
+            </div>
+          </main>
+
+          <footer class="workspace-footer">
+            <span class="wf-mark">SHIVAIZER // ERP COPILOT</span>
+            <span class="wf-meta">JWT TENANT LOCK &middot; SQLGLOT AST &middot; LIMIT 100</span>
+            <span class="wf-copy">&copy; 2026 SHIVAIZER SYSTEMS</span>
+          </footer>
+        </div>
+      </div>
+    </div>
+  </div>
+}

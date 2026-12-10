@@ -1,0 +1,287 @@
+@import './styles/tokens.css';
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  scroll-behavior: smooth;
+}
+
+section[id],
+footer[id] {
+  scroll-margin-top: 88px;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  min-height: 100vh;
+  background-color: var(--bg-viewport);
+  color: var(--ink-primary);
+  font-family: var(--font-sans);
+  font-weight: 400;
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+h1,
+h2,
+h3,
+h4 {
+  font-family: var(--font-sans);
+  letter-spacing: -0.06em;
+}
+
+code,
+kbd,
+pre {
+  font-family: var(--font-mono);
+}
+
+button,
+input,
+textarea,
+select {
+  font-family: var(--font-sans);
+}
+
+button {
+  cursor: pointer;
+}
+
+:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+}
+
+/* --- Architectural 60px Hairline Grid --- */
+.obsidian-grid-bg {
+  background-image:
+    linear-gradient(to right, rgba(255, 255, 255, 0.035) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(255, 255, 255, 0.035) 1px, transparent 1px);
+  background-size: 60px 60px;
+}
+
+:root[data-theme='light'] .obsidian-grid-bg {
+  background-image:
+    linear-gradient(to right, rgba(0, 0, 0, 0.05) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(0, 0, 0, 0.05) 1px, transparent 1px);
+  background-size: 60px 60px;
+}
+
+/* --- Floating Shell Container --- */
+.floating-shell-viewport {
+  min-height: 100vh;
+  background: var(--bg-viewport);
+  padding: 18px;
+  position: relative;
+  overflow-x: clip;
+}
+
+.floating-shell {
+  position: relative;
+  max-width: 1600px;
+  margin: 0 auto;
+  background: var(--bg-shell);
+  border-radius: var(--radius-xl);
+  border: 1px solid var(--surface-border);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
+  overflow: clip;
+}
+
+/* --- Crisp Opaque Component Primitives --- */
+.lime-logo-box {
+  width: 36px;
+  height: 36px;
+  border-radius: 0.75rem;
+  background: var(--accent-lime);
+  color: var(--ink-contrast);
+  font-weight: 700;
+  font-size: 17px;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.white-pill-btn {
+  min-height: 36px;
+  padding: 8px 18px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-pill);
+  background: var(--btn-submit-bg);
+  color: var(--btn-submit-fg);
+  font-size: 12.5px;
+  font-weight: 700;
+  white-space: nowrap;
+  transition:
+    transform var(--dur-fast) var(--ease-standard),
+    background-color var(--dur-fast) var(--ease-standard),
+    color var(--dur-fast) var(--ease-standard);
+}
+
+.white-pill-btn:hover {
+  background: var(--accent-lime);
+  color: var(--ink-contrast);
+  border-color: var(--accent-lime);
+  transform: scale(1.03);
+}
+
+.bento-card {
+  position: relative;
+  overflow: hidden;
+  padding: 1.75rem;
+  border-radius: var(--radius-xl);
+  border: 1px solid var(--surface-border);
+  background: var(--bg-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+  transition: border-color var(--dur-base) var(--ease-standard);
+}
+
+.bento-card:hover {
+  border-color: var(--surface-border-hover);
+}
+
+.surface-card {
+  background: var(--bg-surface-elevated);
+  border: 1px solid var(--surface-border);
+  border-radius: var(--radius-md);
+}
+
+.lime-action-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.65rem;
+  background-color: var(--accent-lime);
+  color: var(--ink-contrast);
+  font-family: var(--font-sans);
+  font-weight: 700;
+  border: 1px solid var(--accent-lime);
+  border-radius: var(--radius-pill);
+  padding: 1rem 2rem;
+  transition:
+    transform var(--dur-fast) var(--ease-standard),
+    background-color var(--dur-fast) var(--ease-standard);
+}
+
+.lime-action-btn:hover:not(:disabled) {
+  background-color: var(--accent-lime-hover);
+  transform: scale(1.03);
+}
+
+.lime-action-btn:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.lime-action-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.system-status-tag {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-family: 'JetBrains Mono', monospace;
+  text-transform: uppercase;
+  letter-spacing: 0.2em;
+  font-size: 10px;
+  color: var(--ink-primary);
+  white-space: nowrap;
+}
+
+.system-status-tag .status-dot-static {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background-color: var(--status-dot-fg);
+  flex-shrink: 0;
+}
+
+/* --- Keyframes --- */
+@keyframes enterRow {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes enterInspector {
+  from {
+    opacity: 0;
+    transform: translateX(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes enterCallout {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes shimmerPulse {
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 0.75;
+  }
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (max-width: 768px) {
+  .floating-shell-viewport {
+    padding: 8px;
+  }
+
+  .floating-shell {
+    border-radius: 2rem;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

@@ -1,0 +1,67 @@
+services:
+  mysql:
+    image: mysql:8.0
+    container_name: shivaizer2-mysql
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-shivaizer_root_pw}
+    ports:
+      - "${MYSQL_PORT:-3306}:3306"
+    volumes:
+      - ./db/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+      - ./db/seed_data.sql:/docker-entrypoint-initdb.d/02-seed_data.sql:ro
+      - shivaizer2_mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysql", "-h", "127.0.0.1", "-u", "root", "-p${MYSQL_ROOT_PASSWORD:-shivaizer_root_pw}", "-e", "SELECT 1 FROM shivaizer_tenant_beta.purchase_orders LIMIT 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
+  backend-python:
+    build:
+      context: ./backend-python
+    container_name: shivaizer2-backend-python
+    depends_on:
+      mysql:
+        condition: service_healthy
+    environment:
+      DB_MODE: mysql
+      MYSQL_HOST: mysql
+      MYSQL_PORT: 3306
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-shivaizer_root_pw}
+      # Note: DB names and RO users/passwords below must match db/schema.sql and db/seed_data.sql
+      MYSQL_CONTROL_DB: ${MYSQL_CONTROL_DB:-shivaizer_control}
+      MYSQL_ALPHA_DB: ${MYSQL_ALPHA_DB:-shivaizer_tenant_alpha}
+      MYSQL_ALPHA_RO_USER: ${MYSQL_ALPHA_RO_USER:-copilot_ro_alpha}
+      MYSQL_ALPHA_RO_PASSWORD: ${MYSQL_ALPHA_RO_PASSWORD:-alpha_ro_pw_2026}
+      MYSQL_BETA_DB: ${MYSQL_BETA_DB:-shivaizer_tenant_beta}
+      MYSQL_BETA_RO_USER: ${MYSQL_BETA_RO_USER:-copilot_ro_beta}
+      MYSQL_BETA_RO_PASSWORD: ${MYSQL_BETA_RO_PASSWORD:-beta_ro_pw_2026}
+      JWT_SECRET: ${JWT_SECRET:-shivaizer-dev-jwt-secret-change-in-production-min-32-bytes-2026}
+      JWT_ALGORITHM: ${JWT_ALGORITHM:-HS256}
+      JWT_EXPIRATION_MINUTES: ${JWT_EXPIRATION_MINUTES:-480}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:4200,http://127.0.0.1:4200}
+      LLM_MODE: ${LLM_MODE:-mock}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://api.openai.com/v1}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
+    ports:
+      - "${BACKEND_PORT:-8000}:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  frontend-angular:
+    build:
+      context: ./frontend-angular
+    container_name: shivaizer2-frontend-angular
+    depends_on:
+      backend-python:
+        condition: service_healthy
+    ports:
+      - "${FRONTEND_PORT:-4200}:80"
+
+volumes:
+  shivaizer2_mysql_data:
