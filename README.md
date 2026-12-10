@@ -131,11 +131,34 @@ cd ../frontend-angular
 npm run build
 ```
 
-## Demo Walkthrough Guide (Option B)
-1. **Tenant Isolation & Inspector Drawer**: Sign in as `alpha_admin`, run *"Low Stock Alert"*, verify all SKUs are `SKU-A-*`, and inspect the **Trace**, **SQL**, **Row** (click any table row), and **Audit** tabs.
-2. **Tenant Spoofing Simulation**: Check **Simulate tenant spoof** beneath the query bar (injects `X-Tenant-ID: tenant_beta` + payload `tenant_id: tenant_beta`) and run a query. The **Trace** tab displays `IGNORED — JWT tenant enforced`, server logs record the ignored attempt, and only Alpha records return.
-3. **RBAC & Security Probes**: Sign in as `alpha_sales`, `alpha_purchase`, or `alpha_viewer`. Inspect the **RBAC Table Access** lock matrix in the sidebar, verify excluded cost/price columns, and click a red **403 Security Probe** (*"RBAC Test"* or *"Prompt Injection Test"*) to trigger the HTTP `403` denial banner and **Load Permitted Query** recovery.
-4. **Cross-Tenant Comparison**: Sign in as `beta_admin` and verify only `SKU-B-*` / `SO-B-*` rows and `tenant_beta` audit logs appear.
+## Step-by-Step Visual Guide (Live Demo Walkthrough)
+
+Try it live at **https://shivaizer-task.onrender.com/** using any of the 8 demo accounts above (password: `Shivaizer@2026`).
+
+### Step 1: Sign In & Choose a Tenant Role
+Open the login console and pick an account from the **Demo Sandbox Accounts** drawer (for example, `alpha_admin` for Acme Manufacturing or `beta_admin` for Beacon Logistics) to receive a signed JWT bound to that user's `tenant_id` and `role`.
+
+![Step 1 — Sign In and Demo Sandbox Accounts](docs/screenshots/01-login-sandbox.png)
+
+### Step 2: Run a Natural-Language Query & Inspect Execution Trace
+Once signed in as `alpha_admin`, click **Low Stock Alert** (or type any ERP question) and press **Run**. Only Acme Manufacturing (`SKU-A-*`) records return, and the **Trace**, **SQL**, **Row**, and **Audit** inspector tabs show the verified `tenant_alpha` boundary, planner mode, and allowed tables.
+
+![Step 2 — Alpha Admin Low Stock Query and Trace Inspector](docs/screenshots/02-alpha-admin-query-trace.png)
+
+### Step 3: Simulate a Tenant Spoofing Attack (`X-Tenant-ID` / Payload Override)
+Check **Simulate tenant spoof** beneath the query bar and click **Run** again. The client injects a foreign `X-Tenant-ID: tenant_beta` header and `tenant_id: tenant_beta` request field, which the backend ignores and logs — the **Trace** tab reports `IGNORED — JWT tenant enforced` and only `SKU-A-*` records return.
+
+![Step 3 — Tenant Spoof Attempt Ignored by JWT Boundary](docs/screenshots/03-tenant-spoof-ignored.png)
+
+### Step 4: Test RBAC Table Locks & 403 Security Probes
+Sign out and sign in as a restricted role such as `alpha_sales`. The sidebar **RBAC Table Access** matrix locks `purchase_orders` and `vendors` and masks `unit_cost` on `inventory_items`. Clicking a red **403 Security Probe** (*RBAC Test: Vendors* or *Prompt Injection Test*) triggers an `HTTP 403` security denial banner with a one-click **Load Permitted Query** recovery action.
+
+![Step 4 — RBAC Lock Matrix and HTTP 403 Security Denial](docs/screenshots/04-rbac-403-denial.png)
+
+### Step 5: Verify Cross-Tenant Isolation & Tenant-Scoped Audit Logs
+Sign in as `beta_admin` and run **Low Stock Alert**. Only Beacon Logistics (`SKU-B-*`) rows appear, and the **Audit** inspector tab displays audit events strictly scoped to `tenant_beta` (`beta_admin`, `beta_purchase`, etc.) with zero visibility into `tenant_alpha`.
+
+![Step 5 — Beta Admin Cross-Tenant Isolation and Audit Logs](docs/screenshots/05-beta-admin-audit.png)
 
 ## Submission Packaging Checklist (Option A)
 When creating a clean source repository or ZIP archive for submission, **include**:
