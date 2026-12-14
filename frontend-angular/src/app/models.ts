@@ -74,3 +74,11 @@ export interface HealthStatus {
   db_mode: string;
   llm_mode: string;
 }
+
+export interface SqlWriteResponse {
+  operation: string;
+  target_table: string;
+  affected_rows: number;
+  validated_sql: string;
+  trace: ExecutionTrace;
+}

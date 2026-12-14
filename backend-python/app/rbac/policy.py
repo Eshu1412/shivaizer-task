@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from app.models import RoleType
 
@@ -64,6 +64,7 @@ class RolePolicy:
     allowed_columns: dict[str, tuple[str, ...]]
     restricted_columns: tuple[str, ...]
     allowed_tools: frozenset[str]
+    write_permissions: dict[str, frozenset[str]] = field(default_factory=dict)
 
 
 ROLE_POLICIES: dict[RoleType, RolePolicy] = {
@@ -83,6 +84,12 @@ ROLE_POLICIES: dict[RoleType, RolePolicy] = {
                 "list_vendors",
             }
         ),
+        write_permissions={
+            "sales_orders": frozenset({"INSERT", "UPDATE", "DELETE"}),
+            "purchase_orders": frozenset({"INSERT", "UPDATE", "DELETE"}),
+            "vendors": frozenset({"INSERT", "UPDATE", "DELETE"}),
+            "inventory_items": frozenset({"INSERT", "UPDATE", "DELETE"}),
+        },
     ),
     "SALES": RolePolicy(
         role="SALES",
@@ -110,6 +117,9 @@ ROLE_POLICIES: dict[RoleType, RolePolicy] = {
                 "list_low_stock_inventory",
             }
         ),
+        write_permissions={
+            "sales_orders": frozenset({"INSERT", "UPDATE"}),
+        },
     ),
     "PURCHASE": RolePolicy(
         role="PURCHASE",
@@ -139,6 +149,10 @@ ROLE_POLICIES: dict[RoleType, RolePolicy] = {
                 "list_vendors",
             }
         ),
+        write_permissions={
+            "purchase_orders": frozenset({"INSERT", "UPDATE"}),
+            "vendors": frozenset({"INSERT", "UPDATE"}),
+        },
     ),
     "VIEWER": RolePolicy(
         role="VIEWER",
@@ -163,6 +177,7 @@ ROLE_POLICIES: dict[RoleType, RolePolicy] = {
             "inventory_items.unit_price",
         ),
         allowed_tools=frozenset({"list_inventory_items", "list_low_stock_inventory"}),
+        write_permissions={},
     ),
 }
 
@@ -245,3 +260,27 @@ class RbacPolicyEngine:
             raise RbacAuthorizationError(
                 f"Access denied for role '{role}': column 'unit_price' is restricted."
             )
+
+    @classmethod
+    def validate_write_access(
+        cls,
+        role: RoleType,
+        table: str,
+        operation: str,
+        columns: set[str] | None = None,
+    ) -> None:
+        """Raise RbacAuthorizationError if `role` cannot perform `operation` on `table`/`columns`."""
+        policy = cls.get_policy(role)
+        op_upper = operation.upper()
+        allowed_ops = policy.write_permissions.get(table, frozenset())
+        if op_upper not in allowed_ops:
+            raise RbacAuthorizationError(
+                f"Role '{role}' is not authorized to perform {op_upper} on table '{table}'."
+            )
+        if columns:
+            allowed_cols = set(policy.allowed_columns.get(table, ()))
+            disallowed = sorted(col for col in columns if col not in allowed_cols)
+            if disallowed:
+                raise RbacAuthorizationError(
+                    f"Role '{role}' is not authorized to write column(s) {disallowed} on '{table}'."
+                )

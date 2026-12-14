@@ -8,6 +8,11 @@
 
 html {
   scroll-behavior: smooth;
+  color-scheme: dark;
+}
+
+:root[data-theme='light'] {
+  color-scheme: light;
 }
 
 section[id],
@@ -84,23 +89,24 @@ button {
   background-size: 60px 60px;
 }
 
-/* --- Floating Shell Container --- */
+/* --- Flat Full-Bleed Shell Container --- */
 .floating-shell-viewport {
   min-height: 100vh;
-  background: var(--bg-viewport);
-  padding: 18px;
+  background: var(--bg-shell);
+  padding: 0;
   position: relative;
   overflow-x: clip;
 }
 
 .floating-shell {
   position: relative;
-  max-width: 1600px;
-  margin: 0 auto;
+  width: 100%;
+  min-height: 100vh;
+  margin: 0;
   background: var(--bg-shell);
-  border-radius: var(--radius-xl);
-  border: 1px solid var(--surface-border);
-  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
+  border-radius: 0;
+  border: none;
+  box-shadow: none;
   overflow: clip;
 }
 
@@ -221,6 +227,7 @@ button {
     opacity: 0;
     transform: translateY(4px);
   }
+
   to {
     opacity: 1;
     transform: translateY(0);
@@ -232,6 +239,7 @@ button {
     opacity: 0;
     transform: translateX(8px);
   }
+
   to {
     opacity: 1;
     transform: translateX(0);
@@ -243,6 +251,7 @@ button {
     opacity: 0;
     transform: translateY(-4px);
   }
+
   to {
     opacity: 1;
     transform: translateY(0);
@@ -250,10 +259,12 @@ button {
 }
 
 @keyframes shimmerPulse {
+
   0%,
   100% {
     opacity: 0.35;
   }
+
   50% {
     opacity: 0.75;
   }
@@ -267,15 +278,16 @@ button {
 
 @media (max-width: 768px) {
   .floating-shell-viewport {
-    padding: 8px;
+    padding: 0;
   }
 
   .floating-shell {
-    border-radius: 2rem;
+    border-radius: 0;
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
+
   *,
   *::before,
   *::after {
@@ -284,4 +296,44 @@ button {
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
   }
+}
+
+/* --- Sleek Theme-Aware Scrollbars --- */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.16) transparent;
+}
+
+:root[data-theme='light'] * {
+  scrollbar-color: rgba(0, 0, 0, 0.22) transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.16);
+  border-radius: 9999px;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: rgba(204, 255, 0, 0.48);
+}
+
+*::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+:root[data-theme='light'] *::-webkit-scrollbar-thumb {
+  background: rgba(0, 0, 0, 0.22);
+}
+
+:root[data-theme='light'] *::-webkit-scrollbar-thumb:hover {
+  background: rgba(74, 128, 0, 0.55);
 }

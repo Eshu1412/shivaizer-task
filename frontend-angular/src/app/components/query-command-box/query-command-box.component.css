@@ -16,7 +16,7 @@
 }
 
 .command-bar:focus-within {
-  border-color: var(--surface-border-hover);
+  border-color: var(--accent-lime);
 }
 
 .role-prefix {
@@ -64,11 +64,11 @@
 
 .run-btn:hover:not(:disabled) {
   background: var(--accent-lime-hover);
-  transform: scale(1.03);
+  transform: scale(1.02);
 }
 
 .run-btn:active:not(:disabled) {
-  transform: scale(0.98);
+  transform: scale(0.96);
 }
 
 .run-btn:disabled {
@@ -127,6 +127,7 @@
 }
 
 @media (max-width: 640px) {
+
   .role-prefix,
   .history-hint {
     display: none;

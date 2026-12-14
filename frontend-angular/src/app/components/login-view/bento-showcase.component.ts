@@ -1,11 +1,9 @@
 import { CommonModule } from '@angular/common';
-import { Component, signal } from '@angular/core';
+import { Component } from '@angular/core';
 
-interface TelemetryBar {
-  label: string;
-  heightPct: number;
-  latencyMs: number;
-  tone: 'lime' | 'emerald';
+interface GuardrailRule {
+  code: string;
+  rule: string;
 }
 
 interface RoleBoundary {
@@ -26,42 +24,30 @@ interface RoleBoundary {
           <span>ENFORCEMENT MATRIX</span>
         </div>
         <h2 id="bento-heading" class="section-title">
-          Multi-layered isolation across every query path.
+          Tenant isolation and role enforcement on every query.
         </h2>
       </div>
 
       <div class="bento-grid">
         <article class="bento-card bento-large">
           <div class="bento-top">
-            <span class="bento-tag">STAGE TELEMETRY</span>
-            <span class="bento-metric">{{ telemetryBars[activeBarIdx()].latencyMs }} MS AVG</span>
+            <span class="bento-tag">AST &amp; WRITE GUARDRAILS</span>
+            <span class="bento-metric">SQLGLOT</span>
           </div>
-          <h3>Query Pipeline Latency Profile</h3>
+          <h3>Deterministic Query &amp; Write Checks</h3>
           <p>
-            Deterministic validation stages complete under 20 ms before rows leave the tenant DB.
+            Every generated or submitted SQL statement passes structural AST inspection before
+            reaching a tenant database engine.
           </p>
 
-          <div class="bar-viz" role="group" aria-label="Pipeline stage latency bars">
-            @for (bar of telemetryBars; track bar.label; let idx = $index) {
-              <button
-                type="button"
-                class="bar-col"
-                [class.active]="activeBarIdx() === idx"
-                (mouseenter)="activeBarIdx.set(idx)"
-                (click)="activeBarIdx.set(idx)"
-                [attr.aria-label]="bar.label + ' stage ' + bar.latencyMs + ' ms'"
-              >
-                <span class="bar-track">
-                  <span
-                    class="bar-fill"
-                    [class.fill-emerald]="bar.tone === 'emerald'"
-                    [style.height.%]="bar.heightPct"
-                  ></span>
-                </span>
-                <span class="bar-label">{{ bar.label }}</span>
-              </button>
+          <ul class="rule-list">
+            @for (item of guardrails; track item.code) {
+              <li>
+                <code class="rule-code">{{ item.code }}</code>
+                <span class="rule-text">{{ item.rule }}</span>
+              </li>
             }
-          </div>
+          </ul>
         </article>
 
         <article class="bento-card bento-tall">
@@ -69,8 +55,8 @@ interface RoleBoundary {
             <span class="bento-tag">RBAC SCOPE</span>
             <span class="bento-tag">4 ROLES</span>
           </div>
-          <h3>Role Access Boundaries</h3>
-          <p>Schema pruning and column projections enforce least-privilege access per JWT role.</p>
+          <h3>Role Read &amp; Write Boundaries</h3>
+          <p>Table, column, and write-operation allowlists are enforced per JWT role.</p>
 
           <div class="role-stack">
             @for (rb of roleBoundaries; track rb.role) {
@@ -100,10 +86,13 @@ interface RoleBoundary {
         <article class="bento-card bento-standard">
           <div class="bento-top">
             <span class="bento-tag">AST VALIDATOR</span>
-            <span class="emerald-pill">SELECT ONLY</span>
+            <span class="emerald-pill">RBAC AST</span>
           </div>
-          <h3>SQLGlot Defense</h3>
-          <p>Blocks DDL/DML, multi-statements, cross-DB qualifiers, and metadata side-channels.</p>
+          <h3>Scoped Read &amp; Write SQL</h3>
+          <p>
+            Enforces <code>LIMIT 100</code> on reads, requires <code>WHERE</code> on
+            <code>UPDATE</code>/<code>DELETE</code>, and blocks DDL and system tables.
+          </p>
         </article>
       </div>
     </section>
@@ -125,6 +114,7 @@ interface RoleBoundary {
         font-weight: 700;
         line-height: 1.05;
         color: var(--ink-primary);
+        text-wrap: balance;
       }
       .bento-grid {
         display: grid;
@@ -151,11 +141,13 @@ interface RoleBoundary {
         font-size: 1.5rem;
         font-weight: 700;
         line-height: 1.1;
+        text-wrap: balance;
       }
       .bento-card p {
         margin: 0;
         font-size: 13.5px;
         color: var(--ink-secondary);
+        text-wrap: pretty;
       }
       .bento-accent h3,
       .bento-accent p {
@@ -192,53 +184,33 @@ interface RoleBoundary {
         color: var(--status-ok);
         border: 1px solid var(--status-ok-border);
       }
-      .bar-viz {
-        display: grid;
-        grid-template-columns: repeat(8, minmax(0, 1fr));
-        gap: 10px;
-        height: 170px;
-        align-items: end;
-        padding-top: 12px;
-      }
-      .bar-col {
-        height: 100%;
-        background: transparent;
-        border: none;
+      .rule-list {
+        list-style: none;
+        margin: 0.5rem 0 0;
         padding: 0;
         display: flex;
         flex-direction: column;
-        align-items: center;
-        gap: 8px;
+        gap: 0.55rem;
       }
-      .bar-track {
-        width: 100%;
-        flex: 1;
-        border-radius: var(--radius-pill);
-        background: var(--bg-subtle);
+      .rule-list li {
         display: flex;
-        align-items: flex-end;
-        overflow: hidden;
-        padding: 3px;
+        align-items: baseline;
+        gap: 0.75rem;
+        padding: 0.55rem 0.75rem;
+        border-radius: var(--radius-sm);
+        background: var(--bg-subtle);
+        border: 1px solid var(--surface-border);
       }
-      .bar-fill {
-        width: 100%;
-        border-radius: var(--radius-pill);
-        background: var(--accent-lime);
-        transition: height var(--dur-base) var(--ease-standard), opacity var(--dur-fast) var(--ease-standard);
-        opacity: 0.78;
-      }
-      .bar-fill.fill-emerald {
-        background: var(--accent-emerald);
-      }
-      .bar-col.active .bar-fill,
-      .bar-col:hover .bar-fill {
-        opacity: 1;
-      }
-      .bar-label {
+      .rule-code {
         font-family: var(--font-mono);
-        font-size: 9.5px;
-        letter-spacing: 0.1em;
-        color: var(--ink-secondary);
+        font-size: 10.5px;
+        font-weight: 700;
+        color: var(--code-accent);
+        white-space: nowrap;
+      }
+      .rule-text {
+        font-size: 12.5px;
+        color: var(--ink-primary);
       }
       .role-stack {
         display: flex;
@@ -296,23 +268,17 @@ interface RoleBoundary {
   ],
 })
 export class BentoShowcaseComponent {
-  readonly activeBarIdx = signal(4);
-
-  readonly telemetryBars: TelemetryBar[] = [
-    { label: 'AUTH', heightPct: 44, latencyMs: 11, tone: 'emerald' },
-    { label: 'JWT', heightPct: 68, latencyMs: 6, tone: 'lime' },
-    { label: 'RBAC', heightPct: 82, latencyMs: 4, tone: 'lime' },
-    { label: 'PRUNE', heightPct: 58, latencyMs: 9, tone: 'emerald' },
-    { label: 'AST', heightPct: 96, latencyMs: 12, tone: 'lime' },
-    { label: 'MYSQL', heightPct: 74, latencyMs: 18, tone: 'emerald' },
-    { label: 'GUARD', heightPct: 64, latencyMs: 5, tone: 'lime' },
-    { label: 'AUDIT', heightPct: 88, latencyMs: 8, tone: 'emerald' },
+  readonly guardrails: GuardrailRule[] = [
+    { code: 'SINGLE_STMT', rule: 'Blocks chained statements, SQL comments, and INTO OUTFILE.' },
+    { code: 'ROW_CAP_100', rule: 'Injects or clamps SELECT LIMIT <= 100 on all read queries.' },
+    { code: 'WHERE_GUARD', rule: 'Requires explicit WHERE clauses on UPDATE and DELETE.' },
+    { code: 'COL_SCOPE', rule: 'Blocks restricted columns in SELECT, CTEs, SET, and subqueries.' },
   ];
 
   readonly roleBoundaries: RoleBoundary[] = [
-    { role: 'ADMIN', tables: 'All 4 ERP tables', restriction: 'Scoped to JWT tenant' },
-    { role: 'SALES', tables: 'sales_orders, inventory_items', restriction: 'Excludes unit_cost' },
-    { role: 'PURCHASE', tables: 'purchase_orders, vendors, inventory', restriction: 'Excludes unit_price' },
-    { role: 'VIEWER', tables: 'inventory_items only', restriction: 'Stock quantities only' },
+    { role: 'ADMIN', tables: 'All 4 ERP tables', restriction: 'Read + Write (INSERT, UPDATE, DELETE)' },
+    { role: 'SALES', tables: 'sales_orders, inventory_items', restriction: 'Write: sales_orders (I/U); no unit_cost' },
+    { role: 'PURCHASE', tables: 'purchase_orders, vendors, inventory', restriction: 'Write: POs & vendors (I/U); no unit_price' },
+    { role: 'VIEWER', tables: 'inventory_items only', restriction: 'Read-only; excludes cost & price' },
   ];
 }

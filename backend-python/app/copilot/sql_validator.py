@@ -9,6 +9,7 @@ from typing import TypeVar
 import sqlglot
 from sqlglot import exp
 
+from app.copilot.field_validation import validate_write_field_value
 from app.models import RoleType
 from app.rbac.policy import TABLE_SCHEMAS, RbacAuthorizationError, RbacPolicyEngine, RolePolicy
 
@@ -81,6 +82,10 @@ class SqlValidationError(PermissionError):
     """Raised when generated or supplied SQL violates safety or RBAC rules."""
 
 
+class WriteValueValidationError(SqlValidationError):
+    """Raised when literal values in INSERT/UPDATE violate domain or case rules."""
+
+
 @dataclass(frozen=True)
 class ValidatedSqlPlan:
     """Canonical validated MySQL SQL plus optional SQLite transpilation."""
@@ -88,6 +93,16 @@ class ValidatedSqlPlan:
     mysql_sql: str
     sqlite_sql: str
     referenced_tables: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ValidatedWriteSqlPlan:
+    """Canonical validated write SQL (INSERT/UPDATE/DELETE) plus SQLite transpilation."""
+
+    mysql_sql: str
+    sqlite_sql: str
+    operation: str
+    target_table: str
 
 
 def _strip_single_trailing_semicolon(raw_sql: str) -> str:
@@ -526,8 +541,8 @@ def _enforce_limit(tree: exp.Select) -> None:
         limit_node.set("expression", exp.Literal.number(MAX_ROW_LIMIT))
 
 
-def validate_and_compile_sql(raw_sql: str, role: RoleType) -> ValidatedSqlPlan:
-    """Validate SQL AST against read-only, single-statement, and RBAC allowlist rules."""
+def _precheck_and_parse_single_statement(raw_sql: str) -> exp.Expression:
+    """Run lexical safety checks and parse a single MySQL statement."""
     if not raw_sql or not raw_sql.strip():
         raise SqlValidationError("SQL query is empty.")
 
@@ -555,9 +570,14 @@ def validate_and_compile_sql(raw_sql: str, role: RoleType) -> ValidatedSqlPlan:
         raise SqlValidationError(f"Unparseable SQL: {exc}") from exc
 
     if len(statements) != 1 or statements[0] is None:
-        raise SqlValidationError("Exactly one SELECT statement is required.")
+        raise SqlValidationError("Exactly one SQL statement is required.")
 
-    tree = statements[0]
+    return statements[0]
+
+
+def validate_and_compile_sql(raw_sql: str, role: RoleType) -> ValidatedSqlPlan:
+    """Validate SQL AST against read-only, single-statement, and RBAC allowlist rules."""
+    tree = _precheck_and_parse_single_statement(raw_sql)
     if not isinstance(tree, exp.Select):
         raise SqlValidationError(
             f"Only read-only SELECT statements are permitted (got {type(tree).__name__})."
@@ -588,3 +608,197 @@ def validate_and_compile_sql(raw_sql: str, role: RoleType) -> ValidatedSqlPlan:
         sqlite_sql=sqlite_sql,
         referenced_tables=tuple(t for t in real_tables_seen if t in TABLE_SCHEMAS),
     )
+
+
+def validate_and_compile_write_sql(raw_sql: str, role: RoleType) -> ValidatedWriteSqlPlan:
+    """Validate a write SQL AST (INSERT/UPDATE/DELETE) against RBAC write permissions."""
+    tree = _precheck_and_parse_single_statement(raw_sql)
+
+    if isinstance(tree, exp.Insert):
+        operation = "INSERT"
+    elif isinstance(tree, exp.Update):
+        operation = "UPDATE"
+    elif isinstance(tree, exp.Delete):
+        operation = "DELETE"
+    else:
+        raise SqlValidationError(
+            f"Only INSERT, UPDATE, or DELETE statements are permitted (got {type(tree).__name__})."
+        )
+
+    # Check for forbidden functions or nested dangerous nodes (excluding the root write node).
+    for node in tree.walk():
+        if node is not tree and isinstance(
+            node,
+            (
+                exp.Insert,
+                exp.Update,
+                exp.Delete,
+                exp.Drop,
+                exp.Alter,
+                exp.Create,
+                exp.Command,
+                exp.Union,
+                exp.Intersect,
+                exp.Except,
+                exp.Set,
+                exp.Into,
+                exp.Lock,
+                exp.Use,
+                exp.Show,
+                exp.Transaction,
+                exp.Commit,
+                exp.Rollback,
+                exp.CurrentUser,
+                exp.CurrentSchema,
+                exp.SessionUser,
+                exp.CurrentVersion,
+                exp.Lateral,
+            ),
+        ):
+            raise SqlValidationError(
+                f"Disallowed SQL construct '{type(node).__name__}' detected."
+            )
+        if isinstance(node, exp.Func):
+            candidates = {
+                (node.sql_name() or "").upper(),
+                (node.name or "").upper(),
+                node.this.upper() if isinstance(node.this, str) else "",
+            }
+            for func_name in candidates:
+                if func_name and func_name in FORBIDDEN_FUNCTIONS:
+                    raise SqlValidationError(
+                        f"Forbidden SQL function '{func_name}' is not permitted."
+                    )
+
+    target_columns: set[str] = set()
+    if isinstance(tree, exp.Insert):
+        target = tree.this
+        if isinstance(target, exp.Schema) and isinstance(target.this, exp.Table):
+            table_node = target.this
+            target_columns = {
+                col.name.lower()
+                for col in target.expressions
+                if isinstance(col, exp.Identifier) or hasattr(col, "name")
+            }
+        elif isinstance(target, exp.Table):
+            table_node = target
+        else:
+            raise SqlValidationError("INSERT statement must target a valid table.")
+    elif isinstance(tree, exp.Update):
+        if not isinstance(tree.this, exp.Table):
+            raise SqlValidationError("UPDATE statement must target a valid table.")
+        table_node = tree.this
+        for expr in tree.expressions:
+            if isinstance(expr, exp.EQ) and isinstance(expr.this, exp.Column):
+                target_columns.add(expr.this.name.lower())
+        if tree.args.get("where") is None:
+            raise SqlValidationError("UPDATE statements must include a WHERE clause.")
+    else:  # exp.Delete
+        if not isinstance(tree.this, exp.Table):
+            raise SqlValidationError("DELETE statement must target a valid table.")
+        table_node = tree.this
+        if tree.args.get("where") is None:
+            raise SqlValidationError("DELETE statements must include a WHERE clause.")
+
+    table_name = (table_node.name or "").lower()
+    if not table_name or table_name in FORBIDDEN_TABLES or table_name not in TABLE_SCHEMAS:
+        raise SqlValidationError(f"Target table '{table_name}' is not permitted.")
+
+    RbacPolicyEngine.validate_write_access(
+        role=role,
+        table=table_name,
+        operation=operation,
+        columns=target_columns or None,
+    )
+
+    policy = RbacPolicyEngine.get_policy(role)
+    allowed_target_cols = set(policy.allowed_columns.get(table_name, ()))
+    if isinstance(tree, exp.Insert) and not target_columns:
+        if allowed_target_cols != set(TABLE_SCHEMAS[table_name].keys()):
+            raise SqlValidationError(
+                f"Role '{role}' must specify explicit permitted columns for '{table_name}'."
+            )
+
+    for ref_table in tree.find_all(exp.Table):
+        ref_name = (ref_table.name or "").lower()
+        if ref_name in FORBIDDEN_TABLES or ref_name not in policy.allowed_tables:
+            raise SqlValidationError(
+                f"Role '{role}' is not authorized to reference table '{ref_name}'."
+            )
+
+    table_alias = (table_node.alias or table_name).lower()
+    enclosing_scope: dict[str, _ScopeSource] = {
+        table_alias: ("table", table_name, allowed_target_cols)
+    }
+    for select_node in tree.find_all(exp.Select):
+        if select_node.find_ancestor(exp.Select) is None:
+            _validate_select_scope(
+                select_node,
+                policy=policy,
+                visible_ctes={},
+                enclosing_aliases=enclosing_scope,
+                real_tables_seen=[],
+            )
+
+    for col in tree.find_all(exp.Column):
+        if col.find_ancestor(exp.Select) is not None:
+            continue
+        col_name = (col.name or "").lower()
+        if col_name and col_name not in allowed_target_cols:
+            raise SqlValidationError(
+                f"Role '{role}' is not authorized to reference column '{table_name}.{col_name}'."
+            )
+
+    _validate_write_literal_values(tree, table_name)
+
+    mysql_sql = tree.sql(dialect="mysql")
+    sqlite_sql = sqlglot.transpile(mysql_sql, read="mysql", write="sqlite")[0]
+
+    return ValidatedWriteSqlPlan(
+        mysql_sql=mysql_sql,
+        sqlite_sql=sqlite_sql,
+        operation=operation,
+        target_table=table_name,
+    )
+
+
+def _extract_literal_value(node: exp.Expression) -> tuple[bool, object]:
+    """Return (is_literal, python_value) for simple SQL literal or signed numeric AST nodes."""
+    if isinstance(node, exp.Literal):
+        return True, node.this
+    if isinstance(node, exp.Neg) and isinstance(node.this, exp.Literal) and node.this.is_number:
+        return True, f"-{node.this.this}"
+    if isinstance(node, exp.Null):
+        return True, None
+    return False, None
+
+
+def _validate_write_literal_values(tree: exp.Expression, table_name: str) -> None:
+    """Enforce domain and case-sensitivity validation on INSERT/UPDATE literal values."""
+    if isinstance(tree, exp.Insert):
+        target = tree.this
+        cols: list[str]
+        if isinstance(target, exp.Schema):
+            cols = [c.name.lower() for c in target.expressions if hasattr(c, "name")]
+        else:
+            cols = [c for c in TABLE_SCHEMAS[table_name] if c not in ("id", "created_at", "updated_at")]
+        values_expr = tree.expression
+        if isinstance(values_expr, exp.Values):
+            for tuple_expr in values_expr.expressions:
+                if not isinstance(tuple_expr, exp.Tuple):
+                    continue
+                for col_name, val_node in zip(cols, tuple_expr.expressions, strict=False):
+                    is_lit, val = _extract_literal_value(val_node)
+                    if is_lit:
+                        err = validate_write_field_value(table_name, col_name, val)
+                        if err:
+                            raise WriteValueValidationError(err)
+    elif isinstance(tree, exp.Update):
+        for eq_expr in tree.expressions:
+            if isinstance(eq_expr, exp.EQ) and isinstance(eq_expr.this, exp.Column):
+                col_name = (eq_expr.this.name or "").lower()
+                is_lit, val = _extract_literal_value(eq_expr.expression)
+                if is_lit:
+                    err = validate_write_field_value(table_name, col_name, val)
+                    if err:
+                        raise WriteValueValidationError(err)

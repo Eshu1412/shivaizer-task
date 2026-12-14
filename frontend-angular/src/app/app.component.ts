@@ -9,6 +9,7 @@ import { ResultsGridComponent } from './components/results-grid/results-grid.com
 import { TelemetryStripComponent } from './components/telemetry-strip/telemetry-strip.component';
 import { TopCommandBarComponent } from './components/top-command-bar/top-command-bar.component';
 import { WorkspaceSidebarComponent } from './components/workspace-sidebar/workspace-sidebar.component';
+import { WriteSqlPanelComponent } from './components/write-sql-panel/write-sql-panel.component';
 import { CopilotService } from './copilot.service';
 import {
   AuditLogRow,
@@ -36,6 +37,7 @@ const THEME_STORAGE_KEY = 'shivaizer2_theme';
     ResultsGridComponent,
     InspectorDrawerComponent,
     DenialCalloutComponent,
+    WriteSqlPanelComponent,
   ],
   templateUrl: './app.component.html',
   styleUrl: './app.component.css',
@@ -79,6 +81,16 @@ export class AppComponent implements OnInit {
   readonly selectedRowIndex = signal<number | null>(null);
   readonly selectedRow = signal<Record<string, unknown> | null>(null);
   readonly auditLogs = signal<AuditLogRow[]>([]);
+  readonly writePrefill = signal<{
+    table: string;
+    operation: 'INSERT' | 'UPDATE' | 'DELETE';
+    values: Record<string, string>;
+    matches?: Record<string, unknown>[];
+    where_clause?: string;
+    update_column?: string;
+    update_value?: string;
+    seq: number;
+  } | null>(null);
 
   private skeletonTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -105,6 +117,96 @@ export class AppComponent implements OnInit {
         error: () => localStorage.removeItem(TOKEN_STORAGE_KEY),
       });
     }
+  }
+
+  private tryHandleWriteIntent(prompt: string, role: UserPrincipal['role']): boolean {
+    const isReadOnlyLead = /^\s*(show|list|get|find|what|which|how|count|sum|total|top|display|select|tell|give|describe|explain)\b/i.test(
+      prompt
+    );
+    if (isReadOnlyLead) return false;
+
+    const hasWriteVerb = /\b(add|insert|create|new|generate|populate|seed|invent|fabricate|update|set|change|modify|edit|delete|remove)\b/i.test(
+      prompt
+    );
+    const mentionsErpTarget = /\b(vendors?|suppliers?|sales(?:\s+orders?)?|customers?|purchase(?:\s+orders?)?|pos?|inventory(?:\s+items?)?|items?|stock|skus?|sku-[a-z0-9-]+|so-[a-z0-9-]+|po-[a-z0-9-]+|v-[a-z0-9-]+|unit\s*(?:cost|price)|reorder\s*level|payment\s*(?:terms|method)|warehouse|order\s*(?:number|date|status)|po\s*number|vendor\s*(?:code|name)|records?|data|details?)\b/i.test(
+      prompt
+    );
+    if (!hasWriteVerb || !mentionsErpTarget) return false;
+
+    const tok = this.token();
+    if (!tok) return false;
+
+    this.queryLoading.set(true);
+    this.queryError.set(null);
+    this.api.parseWrite(tok, prompt).subscribe({
+      next: (res) => {
+        this.queryLoading.set(false);
+        this.writePrefill.set({
+          table: res.table,
+          operation: res.operation,
+          values: res.values,
+          matches: res.matches ?? [],
+          where_clause: res.where_clause ?? '',
+          update_column: res.update_column ?? '',
+          update_value: res.update_value ?? '',
+          seq: Date.now(),
+        });
+      },
+      error: (err: HttpErrorResponse) => {
+        this.queryLoading.set(false);
+        const detail =
+          typeof err.error?.detail === 'string'
+            ? err.error.detail
+            : err.message || `Role '${role}' is not authorized for this write operation.`;
+        this.queryError.set({ status: err.status || 403, message: detail });
+      },
+    });
+    return true;
+  }
+
+  submitWriteSql(sql: string): void {
+    const token = this.token();
+    const user = this.currentUser();
+    if (!token || !user) return;
+
+    this.queryLoading.set(true);
+    this.queryError.set(null);
+
+    const spoofTenant: TenantId | null = this.simulateSpoof()
+      ? user.tenant_id === 'tenant_alpha'
+        ? 'tenant_beta'
+        : 'tenant_alpha'
+      : null;
+
+    this.api.writeSql(token, sql, spoofTenant).subscribe({
+      next: (res) => {
+        this.queryLoading.set(false);
+        this.result.set({
+          summary: `${res.operation} on ${res.target_table} succeeded (${res.affected_rows} row(s) affected).`,
+          columns: ['operation', 'target_table', 'affected_rows', 'validated_sql'],
+          rows: [
+            {
+              operation: res.operation,
+              target_table: res.target_table,
+              affected_rows: res.affected_rows,
+              validated_sql: res.validated_sql,
+            },
+          ],
+          trace: res.trace,
+        });
+        if (user.role === 'ADMIN') {
+          this.loadAuditLogs();
+        }
+      },
+      error: (err: HttpErrorResponse) => {
+        this.queryLoading.set(false);
+        const detail =
+          typeof err.error?.detail === 'string'
+            ? err.error.detail
+            : err.message || 'Write SQL request failed.';
+        this.queryError.set({ status: err.status || 403, message: detail });
+      },
+    });
   }
 
   toggleTheme(): void {
@@ -169,6 +271,11 @@ export class AppComponent implements OnInit {
     if (!tok || !user || !prompt) return;
 
     this.queryHistory.update((hist) => [prompt, ...hist.filter((h) => h !== prompt)].slice(0, 15));
+
+    if (this.tryHandleWriteIntent(prompt, user.role)) {
+      return;
+    }
+
     this.queryLoading.set(true);
     this.queryError.set(null);
     this.sortColumn.set(null);
@@ -333,5 +440,6 @@ export class AppComponent implements OnInit {
     this.selectedRowIndex.set(null);
     this.selectedRow.set(null);
     this.queryHistory.set([]);
+    this.writePrefill.set(null);
   }
 }

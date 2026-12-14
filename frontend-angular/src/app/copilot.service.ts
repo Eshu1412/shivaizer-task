@@ -6,10 +6,21 @@ import {
   CopilotQueryResponse,
   HealthStatus,
   SamplePrompt,
+  SqlWriteResponse,
   TenantId,
   TokenResponse,
   UserPrincipal,
 } from './models';
+
+export interface WriteParseResponse {
+  table: string;
+  operation: 'INSERT' | 'UPDATE' | 'DELETE';
+  values: Record<string, string>;
+  matches?: Record<string, unknown>[];
+  where_clause?: string;
+  update_column?: string;
+  update_value?: string;
+}
 
 @Injectable({ providedIn: 'root' })
 export class CopilotService {
@@ -56,6 +67,30 @@ export class CopilotService {
     return this.http.get<AuditLogRow[]>(`${this.baseUrl}/copilot/audit-logs`, {
       headers: this.authHeaders(token),
     });
+  }
+
+  writeSql(
+    token: string,
+    sql: string,
+    simulateSpoofTenant?: TenantId | null
+  ): Observable<SqlWriteResponse> {
+    let headers = this.authHeaders(token);
+    const body: Record<string, unknown> = { sql };
+    if (simulateSpoofTenant) {
+      headers = headers.set('X-Tenant-ID', simulateSpoofTenant);
+      body['tenant_id'] = simulateSpoofTenant;
+    }
+    return this.http.post<SqlWriteResponse>(`${this.baseUrl}/copilot/write`, body, {
+      headers,
+    });
+  }
+
+  parseWrite(token: string, question: string): Observable<WriteParseResponse> {
+    return this.http.post<WriteParseResponse>(
+      `${this.baseUrl}/copilot/parse-write`,
+      { question },
+      { headers: this.authHeaders(token) }
+    );
   }
 
   private authHeaders(token: string): HttpHeaders {

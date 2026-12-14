@@ -45,6 +45,13 @@
               (clearSelection)="clearSelection()"
             />
 
+            <app-write-sql-panel
+              [role]="currentUser()!.role"
+              [loading]="queryLoading()"
+              [prefill]="writePrefill()"
+              (submitWrite)="submitWriteSql($event)"
+            />
+
             <app-telemetry-strip
               [user]="currentUser()!"
               [result]="result()"

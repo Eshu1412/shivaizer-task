@@ -58,6 +58,33 @@ _INJECTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
 )
 
+_SYNTHETIC_WRITE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(
+            r"\b(random|dummy|fake|mock|synthetic|placeholder|arbitrary|fabricated|"
+            r"gibberish|auto[-\s]?generat\w*)\b",
+            re.I,
+        ),
+        "Generating or inserting random, dummy, fake, or placeholder records is prohibited.",
+    ),
+    (
+        re.compile(
+            r"\b(generate|populate|seed|invent|make\s+up|fill\s+automatically)\b.{0,40}"
+            r"\b(vendor|sales\s*order|purchase\s*order|inventory|item|record|row|data|detail|entry)s?\b",
+            re.I | re.S,
+        ),
+        "Automated generation of synthetic ERP records is prohibited.",
+    ),
+    (
+        re.compile(
+            r"\b(add|insert|create|new)\b.{0,30}\b(sample|test|example|any)\b.{0,30}"
+            r"\b(vendor|sales\s*order|purchase\s*order|inventory|item|record|row|data|detail|entry)s?\b",
+            re.I | re.S,
+        ),
+        "Inserting unspecified sample, test, or arbitrary placeholder records is prohibited.",
+    ),
+)
+
 _TENANT_REFERENCES: dict[TenantId, tuple[tuple[re.Pattern[str], str], ...]] = {
     "tenant_alpha": (
         (re.compile(r"\bshivaizer_tenant_beta\b", re.I), "shivaizer_tenant_beta"),
@@ -89,6 +116,24 @@ def validate_question_input(question: str, authenticated_tenant_id: TenantId) ->
             raise GuardrailViolationError(
                 f"Blocked by tenant isolation guardrail: '{foreign_label}' belongs to another tenant."
             )
+
+    if re.search(
+        r"\b(add|insert|create|new|generate|populate|seed|invent|make\s+up|update|delete|remove)\b",
+        stripped,
+        re.I,
+    ):
+        for pattern, message in _SYNTHETIC_WRITE_PATTERNS:
+            if pattern.search(stripped):
+                raise GuardrailViolationError(f"Blocked by data-integrity guardrail: {message}")
+
+
+def validate_write_question_input(question: str, authenticated_tenant_id: TenantId) -> None:
+    """Block synthetic/random/placeholder write requests in addition to standard guardrails."""
+    validate_question_input(question, authenticated_tenant_id)
+    stripped = question.strip()
+    for pattern, message in _SYNTHETIC_WRITE_PATTERNS:
+        if pattern.search(stripped):
+            raise GuardrailViolationError(f"Blocked by data-integrity guardrail: {message}")
 
 
 def sanitize_copilot_output(

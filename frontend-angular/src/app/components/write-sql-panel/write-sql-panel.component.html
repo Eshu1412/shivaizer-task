@@ -1,0 +1,177 @@
+<section class="write-panel" aria-label="RBAC Write Data SQL">
+  <div class="write-header">
+    <button type="button" class="write-toggle" (click)="expanded.set(!expanded())" [attr.aria-expanded]="expanded()">
+      <span class="write-badge">{{ role() }}</span>
+      <span class="write-title">Write Data (RBAC SQL)</span>
+      <svg class="write-chevron" [class.open]="expanded()" viewBox="0 0 24 24" width="14" height="14" fill="none"
+        stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+        <polyline points="9 18 15 12 9 6" />
+      </svg>
+    </button>
+    @if (!canWrite()) {
+    <span class="readonly-pill">Read-Only Role</span>
+    }
+  </div>
+
+  @if (expanded()) {
+  @if (!canWrite()) {
+  <div class="readonly-notice" role="status">
+    Role <strong>{{ role() }}</strong> has read-only access and cannot execute INSERT, UPDATE, or DELETE queries.
+  </div>
+  } @else {
+  <form class="write-form" novalidate (ngSubmit)="onSubmit()">
+    <div class="write-controls">
+      <div class="control-group">
+        <label for="write-table">Target Table</label>
+        <select id="write-table" [ngModel]="selectedTable()" (ngModelChange)="onTableChange($event)"
+          name="selectedTable">
+          @for (tbl of allowedTables(); track tbl) {
+          <option [value]="tbl">{{ tbl }}</option>
+          }
+        </select>
+      </div>
+
+      <div class="control-group">
+        <label for="write-op">Operation</label>
+        <select id="write-op" [ngModel]="selectedOp()" (ngModelChange)="onOpChange($event)" name="selectedOp">
+          @for (op of allowedOps(); track op) {
+          <option [value]="op">{{ op }}</option>
+          }
+        </select>
+      </div>
+    </div>
+
+    @if (selectedOp() === 'INSERT') {
+    <div class="required-section">
+      <div class="required-header-row">
+        <h3 class="required-heading">Required Input Values</h3>
+        @if (promptedFieldNames()) {
+        <button type="button" class="show-all-btn" (click)="showAllFields()">
+          Show all fields
+        </button>
+        }
+      </div>
+      @if (prefilledEntries().length > 0) {
+      <div class="prefilled-strip">
+        <span class="prefilled-label">Captured from query:</span>
+        @for (entry of prefilledEntries(); track entry.label; let i = $index) {
+        <span class="prefilled-chip" [style.--stagger]="i">{{ entry.label }}: <strong>{{ entry.value }}</strong></span>
+        }
+      </div>
+      }
+      <div class="fields-grid">
+        @for (field of visibleFields(); track field.name; let i = $index) {
+        <div class="field-item" [style.--stagger]="i" [class.field-invalid]="missingFields().includes(field.name)">
+          <label [for]="'wf-' + field.name">
+            {{ field.label }}
+            @if (field.required) {
+            <span class="req-star" aria-hidden="true">*</span>
+            }
+          </label>
+          <input [id]="'wf-' + field.name" [type]="field.type" [attr.step]="field.type === 'number' ? 'any' : null"
+            [placeholder]="field.placeholder" [ngModel]="fieldValues()[field.name] || ''"
+            (ngModelChange)="setFieldValue(field.name, $event)" (blur)="onFieldBlur(field)"
+            [attr.aria-invalid]="fieldErrors()[field.name] || missingFields().includes(field.name) ? 'true' : null"
+            [attr.aria-describedby]="fieldErrors()[field.name] ? 'err-' + field.name : null" [name]="'wf_' + field.name"
+            autocomplete="off" />
+          @if (fieldErrors()[field.name]) {
+          <p class="field-error" [id]="'err-' + field.name">{{ fieldErrors()[field.name] }}</p>
+          }
+        </div>
+        }
+      </div>
+    </div>
+    }
+
+    @if (selectedOp() === 'UPDATE') {
+    <div class="required-section">
+      <h3 class="required-heading">Required Input Values</h3>
+      <div class="fields-grid">
+        <div class="field-item" [class.field-invalid]="missingFields().includes('updateColumn')">
+          <label for="wf-upd-col">Column to Update <span class="req-star">*</span></label>
+          <select id="wf-upd-col" [ngModel]="updateColumn()" (ngModelChange)="onUpdateColumnChange($event)"
+            name="updateColumn">
+            @for (field of activeFields(); track field.name) {
+            <option [value]="field.name">{{ field.label }} ({{ field.name }})</option>
+            }
+          </select>
+        </div>
+        <div class="field-item" [class.field-invalid]="missingFields().includes('updateValue')">
+          <label for="wf-upd-val">New Value <span class="req-star">*</span></label>
+          <input id="wf-upd-val" type="text" placeholder="Enter new value" [ngModel]="updateValue()"
+            (ngModelChange)="onUpdateValueChange($event)" (blur)="onUpdateValueBlur()"
+            [attr.aria-invalid]="fieldErrors()['updateValue'] || missingFields().includes('updateValue') ? 'true' : null"
+            [attr.aria-describedby]="fieldErrors()['updateValue'] ? 'err-updateValue' : null" name="updateValue"
+            autocomplete="off" />
+          @if (fieldErrors()['updateValue']) {
+          <p class="field-error" id="err-updateValue">{{ fieldErrors()['updateValue'] }}</p>
+          }
+        </div>
+        <div class="field-item field-wide" [class.field-invalid]="missingFields().includes('whereClause')">
+          <label for="wf-upd-where">WHERE Condition <span class="req-star">*</span></label>
+          <input id="wf-upd-where" type="text" placeholder="e.g. id = 1" [ngModel]="whereClause()"
+            (ngModelChange)="onWhereChange($event)" (blur)="onWhereBlur()"
+            [attr.aria-invalid]="fieldErrors()['whereClause'] || missingFields().includes('whereClause') ? 'true' : null"
+            [attr.aria-describedby]="fieldErrors()['whereClause'] ? 'err-upd-whereClause' : null" name="whereClause"
+            autocomplete="off" />
+          @if (fieldErrors()['whereClause']) {
+          <p class="field-error" id="err-upd-whereClause">{{ fieldErrors()['whereClause'] }}</p>
+          }
+        </div>
+      </div>
+    </div>
+    }
+
+    @if (selectedOp() === 'DELETE') {
+    <div class="required-section">
+      <h3 class="required-heading">Required Input Values</h3>
+      <div class="fields-grid">
+        <div class="field-item field-wide" [class.field-invalid]="missingFields().includes('whereClause')">
+          <label for="wf-del-where">WHERE Condition <span class="req-star">*</span></label>
+          <input id="wf-del-where" type="text" placeholder="e.g. id = 1" [ngModel]="whereClause()"
+            (ngModelChange)="onWhereChange($event)" (blur)="onWhereBlur()"
+            [attr.aria-invalid]="fieldErrors()['whereClause'] || missingFields().includes('whereClause') ? 'true' : null"
+            [attr.aria-describedby]="fieldErrors()['whereClause'] ? 'err-del-whereClause' : null" name="whereClause"
+            autocomplete="off" />
+          @if (fieldErrors()['whereClause']) {
+          <p class="field-error" id="err-del-whereClause">{{ fieldErrors()['whereClause'] }}</p>
+          }
+        </div>
+      </div>
+    </div>
+    }
+
+    @if (selectedOp() !== 'INSERT' && matchingRows().length > 0) {
+    <div class="matches-section">
+      <h3 class="required-heading">Matching Records (Select to Target ID)</h3>
+      <div class="matches-list">
+        @for (row of matchingRows(); track row['id']; let i = $index) {
+        <button type="button" class="match-row-btn" [style.--stagger]="i"
+          [class.match-row-selected]="whereClause().trim() === 'id = ' + row['id']" (click)="selectMatchRow(row)">
+          <span class="match-id">id={{ row['id'] }}</span>
+          <span class="match-summary">{{ formatMatchSummary(row) }}</span>
+        </button>
+        }
+      </div>
+    </div>
+    }
+
+    @if (validationError()) {
+    <div #errorSummary class="validation-error" role="alert" tabindex="-1">
+      {{ validationError() }}
+    </div>
+    }
+
+    <div class="write-actions">
+      <button type="submit" class="write-submit-btn" [disabled]="loading()">
+        @if (loading()) {
+        <span>Executing...</span>
+        } @else {
+        <span>Execute {{ selectedOp() }}</span>
+        }
+      </button>
+    </div>
+  </form>
+  }
+  }
+</section>

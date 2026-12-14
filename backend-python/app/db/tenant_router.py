@@ -26,12 +26,13 @@ _TENANT_TABLE_PREFIXES: dict[TenantId, str] = {
 
 
 def rewrite_sql_for_prefixed_tenant(sql: str, tenant_id: TenantId) -> str:
-    """Prefix physical ERP table names in a validated MySQL SELECT AST for single-DB isolation."""
+    """Prefix physical ERP table names in a validated MySQL AST for single-DB isolation."""
     prefix = _TENANT_TABLE_PREFIXES.get(tenant_id)
     if prefix is None:
         raise ValueError(f"Unknown tenant_id '{tenant_id}'")
 
     tree = sqlglot.parse_one(sql, read="mysql")
+    is_write_stmt = isinstance(tree, (exp.Insert, exp.Update, exp.Delete))
     cte_names = {
         cte.alias_or_name.lower()
         for cte in tree.find_all(exp.CTE)
@@ -42,7 +43,7 @@ def rewrite_sql_for_prefixed_tenant(sql: str, tenant_id: TenantId) -> str:
         if raw_name in cte_names:
             continue
         if raw_name in _ERP_TABLES and not table.db:
-            if not table.alias:
+            if not is_write_stmt and not table.alias:
                 table.set("alias", exp.TableAlias(this=exp.to_identifier(raw_name)))
             table.set("this", exp.to_identifier(f"{prefix}{raw_name}"))
     return tree.sql(dialect="mysql")
@@ -67,6 +68,7 @@ class TenantDatabaseRouter:
         self.settings = settings
         self.control_engine: Engine
         self.tenant_engines: dict[TenantId, Engine] = {}
+        self.tenant_write_engines: dict[TenantId, Engine] = {}
         self._single_db_mysql = False
         self._init_engines()
 
@@ -102,6 +104,20 @@ class TenantDatabaseRouter:
                     future=True,
                 ),
             }
+            self.tenant_write_engines = {
+                "tenant_alpha": create_engine(
+                    f"mysql+pymysql://{user}:{pw}@{host}:{port}/{self.settings.mysql_alpha_db}?charset=utf8mb4",
+                    pool_pre_ping=True,
+                    pool_recycle=280,
+                    future=True,
+                ),
+                "tenant_beta": create_engine(
+                    f"mysql+pymysql://{user}:{pw}@{host}:{port}/{self.settings.mysql_beta_db}?charset=utf8mb4",
+                    pool_pre_ping=True,
+                    pool_recycle=280,
+                    future=True,
+                ),
+            }
             return
 
         data_dir = self.settings.resolved_sqlite_dir()
@@ -125,6 +141,18 @@ class TenantDatabaseRouter:
             "tenant_alpha": self._create_ro_sqlite_engine(alpha_path),
             "tenant_beta": self._create_ro_sqlite_engine(beta_path),
         }
+        self.tenant_write_engines = {
+            "tenant_alpha": create_engine(
+                f"sqlite:///{alpha_path.as_posix()}",
+                connect_args={"check_same_thread": False},
+                future=True,
+            ),
+            "tenant_beta": create_engine(
+                f"sqlite:///{beta_path.as_posix()}",
+                connect_args={"check_same_thread": False},
+                future=True,
+            ),
+        }
 
     def _init_single_db_mysql(self) -> None:
         self._single_db_mysql = True
@@ -143,6 +171,10 @@ class TenantDatabaseRouter:
         self.tenant_engines = {
             "tenant_alpha": self._create_ro_mysql_engine(single_url),
             "tenant_beta": self._create_ro_mysql_engine(single_url),
+        }
+        self.tenant_write_engines = {
+            "tenant_alpha": self.control_engine,
+            "tenant_beta": self.control_engine,
         }
 
     @staticmethod
@@ -198,7 +230,28 @@ class TenantDatabaseRouter:
             rows = _normalize_rows(result.mappings().all())
             return columns, rows
 
+    def execute_tenant_write_query(
+        self,
+        tenant_id: TenantId,
+        sql: str,
+        params: dict[str, Any] | None = None,
+    ) -> int:
+        """Execute a validated write statement (INSERT/UPDATE/DELETE) against the tenant's RW engine."""
+        if tenant_id not in self.tenant_write_engines:
+            raise ValueError(f"Unknown tenant_id '{tenant_id}'")
+        engine = self.tenant_write_engines[tenant_id]
+        exec_sql = (
+            rewrite_sql_for_prefixed_tenant(sql, tenant_id)
+            if self._single_db_mysql
+            else sql
+        )
+        with engine.begin() as conn:
+            result = conn.execute(text(exec_sql), params or {})
+            return int(result.rowcount or 0)
+
     def close(self) -> None:
         self.control_engine.dispose()
         for engine in self.tenant_engines.values():
+            engine.dispose()
+        for engine in self.tenant_write_engines.values():
             engine.dispose()

@@ -13,9 +13,9 @@
     </div>
     <p class="callout-msg">{{ message() }}</p>
     @if (status() === 403 || status() === 422) {
-      <button type="button" class="recover-btn" (click)="recover.emit()">
-        Load Permitted Query
-      </button>
+    <button type="button" class="recover-btn" (click)="recover.emit()">
+      Load Permitted Query
+    </button>
     }
   </div>
 </section>

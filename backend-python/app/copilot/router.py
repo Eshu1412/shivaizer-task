@@ -1,18 +1,35 @@
 """AI Copilot query, role-scoped sample prompts, and tenant-scoped audit log endpoints."""
 from __future__ import annotations
 
+import time
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.auth.dependencies import detect_and_log_ignored_tenant, get_current_user
 from app.copilot.guardrails import GuardrailViolationError
 from app.copilot.planner import CopilotPlanner, PlannerConfigurationError
-from app.copilot.sql_validator import SqlValidationError
+from app.copilot.sql_validator import (
+    SqlValidationError,
+    WriteValueValidationError,
+    validate_and_compile_write_sql,
+)
+from app.db.audit import record_audit_log
 from app.db.tenant_router import TenantDatabaseRouter
-from app.models import CopilotQueryRequest, CopilotQueryResponse, SamplePrompt, UserPrincipal
-from app.rbac.policy import RbacAuthorizationError
+from app.models import (
+    CopilotQueryRequest,
+    CopilotQueryResponse,
+    ExecutionTrace,
+    SamplePrompt,
+    SqlWriteRequest,
+    SqlWriteResponse,
+    UserPrincipal,
+    WriteParseRequest,
+    WriteParseResponse,
+)
+from app.rbac.policy import RbacAuthorizationError, RbacPolicyEngine
 
 router = APIRouter(prefix="/api/copilot", tags=["copilot"])
 
@@ -46,6 +63,135 @@ def query_copilot(
     except PlannerConfigurationError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+
+
+@router.post("/write", response_model=SqlWriteResponse)
+def write_sql_query(
+    payload: SqlWriteRequest,
+    request: Request,
+    principal: UserPrincipal = Depends(get_current_user),
+) -> SqlWriteResponse:
+    """Validate, authorize via RBAC, execute, and audit a write SQL statement."""
+    started = time.perf_counter()
+    spoof_ignored = detect_and_log_ignored_tenant(
+        request,
+        principal.tenant_id,
+        extra_body=payload.model_extra,
+        username=principal.username,
+    )
+    db_router: TenantDatabaseRouter = request.app.state.db_router
+    policy = RbacPolicyEngine.get_policy(principal.role)
+
+    try:
+        plan = validate_and_compile_write_sql(payload.sql, principal.role)
+        exec_sql = plan.mysql_sql if db_router.settings.db_mode == "mysql" else plan.sqlite_sql
+        affected_rows = db_router.execute_tenant_write_query(principal.tenant_id, exec_sql)
+        latency_ms = int((time.perf_counter() - started) * 1000)
+        record_audit_log(
+            router=db_router,
+            principal=principal,
+            question=payload.sql,
+            decision="ALLOWED",
+            planner_mode="sql_write",
+            latency_ms=latency_ms,
+            executed_sql=plan.mysql_sql,
+            row_count=affected_rows,
+        )
+        return SqlWriteResponse(
+            operation=plan.operation,
+            target_table=plan.target_table,
+            affected_rows=affected_rows,
+            validated_sql=plan.mysql_sql,
+            trace=ExecutionTrace(
+                tenant_id=principal.tenant_id,
+                tenant_name=principal.tenant_name,
+                role=principal.role,
+                allowed_tables=sorted(policy.allowed_tables),
+                restricted_columns=list(policy.restricted_columns),
+                planner_mode="sql_write",
+                validated_sql=plan.mysql_sql,
+                row_count=affected_rows,
+                latency_ms=latency_ms,
+                spoof_ignored=spoof_ignored,
+                decision="ALLOWED",
+            ),
+        )
+    except WriteValueValidationError as exc:
+        latency_ms = int((time.perf_counter() - started) * 1000)
+        record_audit_log(
+            router=db_router,
+            principal=principal,
+            question=payload.sql,
+            decision="DENIED",
+            planner_mode="sql_write",
+            latency_ms=latency_ms,
+            denial_reason=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    except (RbacAuthorizationError, SqlValidationError, PermissionError) as exc:
+        latency_ms = int((time.perf_counter() - started) * 1000)
+        record_audit_log(
+            router=db_router,
+            principal=principal,
+            question=payload.sql,
+            decision="DENIED",
+            planner_mode="sql_write",
+            latency_ms=latency_ms,
+            denial_reason=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(exc),
+        ) from exc
+    except SQLAlchemyError as exc:
+        latency_ms = int((time.perf_counter() - started) * 1000)
+        err_msg = str(getattr(exc, "orig", exc))
+        record_audit_log(
+            router=db_router,
+            principal=principal,
+            question=payload.sql,
+            decision="DENIED",
+            planner_mode="sql_write",
+            latency_ms=latency_ms,
+            denial_reason=err_msg,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Database write rejected: {err_msg}",
+        ) from exc
+
+
+@router.post("/parse-write", response_model=WriteParseResponse)
+def parse_write_query(
+    payload: WriteParseRequest,
+    request: Request,
+    principal: UserPrincipal = Depends(get_current_user),
+) -> WriteParseResponse:
+    """Parse a natural-language write command via the LLM and enforce RBAC."""
+    started = time.perf_counter()
+    planner: CopilotPlanner = request.app.state.copilot_planner
+    db_router: TenantDatabaseRouter = request.app.state.db_router
+    try:
+        result = planner.parse_write_intent(principal=principal, question=payload.question)
+        return WriteParseResponse(**result)
+    except (RbacAuthorizationError, GuardrailViolationError, PermissionError) as exc:
+        latency_ms = int((time.perf_counter() - started) * 1000)
+        record_audit_log(
+            router=db_router,
+            principal=principal,
+            question=payload.question,
+            decision="DENIED",
+            planner_mode="write_parse",
+            latency_ms=latency_ms,
+            denial_reason=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
             detail=str(exc),
         ) from exc
 

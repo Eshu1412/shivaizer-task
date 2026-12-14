@@ -84,3 +84,39 @@ class SamplePrompt(BaseModel):
     domain: str
     question: str
     expected_outcome: str
+
+
+class SqlWriteRequest(BaseModel):
+    """Raw SQL write (INSERT/UPDATE/DELETE) payload."""
+
+    model_config = ConfigDict(extra="allow")
+
+    sql: str = Field(..., min_length=1, max_length=4000)
+
+
+class SqlWriteResponse(BaseModel):
+    """Structured response returned by /api/copilot/write."""
+
+    operation: str
+    target_table: str
+    affected_rows: int
+    validated_sql: str
+    trace: ExecutionTrace
+
+
+class WriteParseRequest(BaseModel):
+    """Natural-language write prompt to be parsed by the LLM."""
+
+    question: str = Field(..., min_length=1, max_length=1000)
+
+
+class WriteParseResponse(BaseModel):
+    """Structured table, operation, and extracted field values from LLM."""
+
+    table: str
+    operation: Literal["INSERT", "UPDATE", "DELETE"]
+    values: dict[str, str]
+    matches: list[dict[str, Any]] = Field(default_factory=list)
+    where_clause: str = ""
+    update_column: str = ""
+    update_value: str = ""

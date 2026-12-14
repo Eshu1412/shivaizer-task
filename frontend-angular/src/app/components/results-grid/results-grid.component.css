@@ -4,6 +4,7 @@
   border: 1px solid var(--surface-border);
   border-radius: var(--radius-xl);
   overflow: hidden;
+  animation: enterSurface 220ms cubic-bezier(0.2, 0, 0, 1) both;
   transition: border-color var(--dur-base) var(--ease-standard);
 }
 
@@ -38,6 +39,7 @@
   margin: 0;
   font-size: 13.5px;
   color: var(--ink-primary);
+  text-wrap: pretty;
 }
 
 .grid-toolbar {
@@ -62,10 +64,12 @@
   font-size: 15px;
   font-weight: 700;
   letter-spacing: -0.03em;
+  text-wrap: balance;
 }
 
 .row-counter {
   font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
   font-size: 11px;
   color: var(--ink-secondary);
 }
@@ -83,11 +87,16 @@
 
 .filter-input:focus {
   border-color: var(--focus-ring);
-  outline: none;
+}
+
+.filter-input:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
 }
 
 .export-btn,
 .clear-btn {
+  position: relative;
   height: 32px;
   padding: 0 14px;
   border: 1px solid var(--surface-border);
@@ -99,7 +108,18 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  transition: border-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard);
+  transition:
+    transform var(--dur-press) var(--ease-standard),
+    border-color var(--dur-fast) var(--ease-standard),
+    color var(--dur-fast) var(--ease-standard),
+    background-color var(--dur-fast) var(--ease-standard);
+}
+
+.export-btn::after,
+.clear-btn::after {
+  content: '';
+  position: absolute;
+  inset: -4px;
 }
 
 .export-btn:hover,
@@ -107,6 +127,23 @@
   border-color: var(--surface-border-hover);
   color: var(--hover-lime-ink);
   background: var(--hover-lime-bg);
+}
+
+.export-btn:active,
+.clear-btn:active {
+  transform: scale(0.96);
+}
+
+@keyframes enterSurface {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
 }
 
 .table-scroll {

@@ -5,7 +5,10 @@ import { SamplePrompt, UserPrincipal } from '../../models';
 interface TableAccessRow {
   table: string;
   allowed: boolean;
+  canWrite: boolean;
+  writeOps: string;
   note: string;
+  tooltip: string;
 }
 
 @Component({
@@ -37,29 +40,63 @@ export class WorkspaceSidebarComponent {
       {
         table: 'sales_orders',
         allowed: role === 'ADMIN' || role === 'SALES',
-        note: role === 'ADMIN' || role === 'SALES' ? 'read' : 'locked',
+        canWrite: role === 'ADMIN' || role === 'SALES',
+        writeOps: role === 'ADMIN' ? 'I/U/D' : 'I/U',
+        note: '',
+        tooltip:
+          role === 'ADMIN'
+            ? 'Read + Write (INSERT, UPDATE, DELETE)'
+            : role === 'SALES'
+              ? 'Read + Write (INSERT, UPDATE)'
+              : 'No access for this role',
       },
       {
         table: 'purchase_orders',
         allowed: role === 'ADMIN' || role === 'PURCHASE',
-        note: role === 'ADMIN' || role === 'PURCHASE' ? 'read' : 'locked',
+        canWrite: role === 'ADMIN' || role === 'PURCHASE',
+        writeOps: role === 'ADMIN' ? 'I/U/D' : 'I/U',
+        note: '',
+        tooltip:
+          role === 'ADMIN'
+            ? 'Read + Write (INSERT, UPDATE, DELETE)'
+            : role === 'PURCHASE'
+              ? 'Read + Write (INSERT, UPDATE)'
+              : 'No access for this role',
       },
       {
         table: 'vendors',
         allowed: role === 'ADMIN' || role === 'PURCHASE',
-        note: role === 'ADMIN' || role === 'PURCHASE' ? 'read' : 'locked',
+        canWrite: role === 'ADMIN' || role === 'PURCHASE',
+        writeOps: role === 'ADMIN' ? 'I/U/D' : 'I/U',
+        note: '',
+        tooltip:
+          role === 'ADMIN'
+            ? 'Read + Write (INSERT, UPDATE, DELETE)'
+            : role === 'PURCHASE'
+              ? 'Read + Write (INSERT, UPDATE)'
+              : 'No access for this role',
       },
       {
         table: 'inventory_items',
         allowed: true,
+        canWrite: role === 'ADMIN',
+        writeOps: role === 'ADMIN' ? 'I/U/D' : '',
         note:
           role === 'ADMIN'
-            ? 'all cols'
+            ? ''
             : role === 'SALES'
               ? 'no cost'
               : role === 'PURCHASE'
                 ? 'no price'
                 : 'qty only',
+        tooltip:
+          role === 'ADMIN'
+            ? 'All columns · Read + Write (INSERT, UPDATE, DELETE)'
+            : role === 'SALES'
+              ? 'Read only (unit_cost restricted)'
+              : role === 'PURCHASE'
+                ? 'Read only (unit_price restricted)'
+                : 'Read only (unit_cost & unit_price restricted)',
       },
     ];
   });

@@ -1,13 +1,8 @@
 @if (mobileOpen()) {
-  <div class="rail-backdrop" (click)="closeMobile.emit()" aria-hidden="true"></div>
+<div class="rail-backdrop" (click)="closeMobile.emit()" aria-hidden="true"></div>
 }
 
-<aside
-  id="workspace-sidebar"
-  class="rail"
-  [class.open]="mobileOpen()"
-  aria-label="Workspace navigation and RBAC scope"
->
+<aside id="workspace-sidebar" class="rail" [class.open]="mobileOpen()" aria-label="Workspace navigation and RBAC scope">
   <div class="rail-header">
     <span class="rail-logo" aria-hidden="true">
       <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
@@ -17,12 +12,7 @@
     </span>
     <span class="rail-title">Shivaizer</span>
     <span class="rail-ver">v1.0</span>
-    <button
-      type="button"
-      class="rail-close-btn"
-      (click)="closeMobile.emit()"
-      aria-label="Close workspace sidebar"
-    >
+    <button type="button" class="rail-close-btn" (click)="closeMobile.emit()" aria-label="Close workspace sidebar">
       &times;
     </button>
   </div>
@@ -54,22 +44,35 @@
       <div class="section-label">RBAC Table Access</div>
       <ul class="access-list">
         @for (item of tableMatrix(); track item.table) {
-          <li [class.locked]="!item.allowed">
-            <span class="access-name">
-              @if (item.allowed) {
-                <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
-                  <polyline points="20 6 9 17 4 12" />
-                </svg>
-              } @else {
-                <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-                  <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
-                  <path d="M7 11V7a5 5 0 0 1 10 0v4" />
-                </svg>
-              }
-              <code>{{ item.table }}</code>
-            </span>
+        <li [class.locked]="!item.allowed" [title]="item.tooltip">
+          <span class="access-name">
+            @if (item.allowed) {
+            <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2"
+              aria-hidden="true">
+              <polyline points="20 6 9 17 4 12" />
+            </svg>
+            } @else {
+            <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2"
+              aria-hidden="true">
+              <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+              <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+            </svg>
+            }
+            <code>{{ item.table }}</code>
+          </span>
+          <span class="access-pills">
+            @if (!item.allowed) {
+            <span class="perm-pill perm-locked">locked</span>
+            } @else {
+            <span class="perm-pill perm-read">R</span>
+            @if (item.canWrite) {
+            <span class="perm-pill perm-write">W · {{ item.writeOps }}</span>
+            } @else if (item.note) {
             <span class="access-note">{{ item.note }}</span>
-          </li>
+            }
+            }
+          </span>
+        </li>
         }
       </ul>
     </section>
@@ -78,32 +81,22 @@
       <div class="section-label">Queries</div>
       <div class="nav-list">
         @for (sample of standardPrompts(); track sample.label) {
-          <button
-            type="button"
-            class="nav-item"
-            [class.active]="activeQuestion() === sample.question"
-            (click)="selectPrompt.emit(sample)"
-            [title]="sample.expected_outcome"
-          >
-            <span class="nav-label">{{ sample.label }}</span>
-            <span class="nav-domain">{{ sample.domain }}</span>
-          </button>
+        <button type="button" class="nav-item" [class.active]="activeQuestion() === sample.question"
+          (click)="selectPrompt.emit(sample)" [title]="sample.expected_outcome">
+          <span class="nav-label">{{ sample.label }}</span>
+          <span class="nav-domain">{{ sample.domain }}</span>
+        </button>
         }
       </div>
 
       <div class="section-label probe-label">Security Probes</div>
       <div class="nav-list">
         @for (sample of securityPrompts(); track sample.label) {
-          <button
-            type="button"
-            class="nav-item nav-probe"
-            [class.active]="activeQuestion() === sample.question"
-            (click)="selectPrompt.emit(sample)"
-            [title]="sample.expected_outcome"
-          >
-            <span class="nav-label">{{ sample.label }}</span>
-            <span class="nav-domain">403</span>
-          </button>
+        <button type="button" class="nav-item nav-probe" [class.active]="activeQuestion() === sample.question"
+          (click)="selectPrompt.emit(sample)" [title]="sample.expected_outcome">
+          <span class="nav-label">{{ sample.label }}</span>
+          <span class="nav-domain">403</span>
+        </button>
         }
       </div>
     </nav>
