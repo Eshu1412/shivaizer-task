@@ -107,6 +107,8 @@ class SqlWriteResponse(BaseModel):
 class WriteParseRequest(BaseModel):
     """Natural-language write prompt to be parsed by the LLM."""
 
+    model_config = ConfigDict(extra="allow")
+
     question: str = Field(..., min_length=1, max_length=1000)
 
 

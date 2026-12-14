@@ -73,6 +73,9 @@ _DANGEROUS_CALL_PATTERN = re.compile(
     re.I,
 )
 _OUTFILE_PATTERN = re.compile(r"\bINTO\s+(?:OUTFILE|DUMPFILE)\b", re.I)
+_PREFIXED_TENANT_TABLE_RE = re.compile(
+    r"^(?:alpha|beta)_(?:vendors|sales_orders|purchase_orders|inventory_items)$"
+)
 
 # Scope source entry: (kind: "table" | "cte" | "subquery", name, allowed_columns_or_None)
 _ScopeSource = tuple[str, str, set[str] | None]
@@ -610,6 +613,38 @@ def validate_and_compile_sql(raw_sql: str, role: RoleType) -> ValidatedSqlPlan:
     )
 
 
+def _has_tautology_or_constant_predicate(expr: exp.Expression) -> bool:
+    """Return True if an expression contains always-true/constant/self-equal predicates."""
+    if isinstance(expr, exp.Paren):
+        return _has_tautology_or_constant_predicate(expr.this)
+    if isinstance(expr, (exp.Boolean, exp.Literal)):
+        return True
+    if isinstance(expr, exp.Not):
+        return not any(expr.find_all(exp.Column)) or _has_tautology_or_constant_predicate(expr.this)
+    if isinstance(expr, (exp.EQ, exp.NEQ, exp.GT, exp.GTE, exp.LT, exp.LTE)):
+        left, right = expr.this, expr.expression
+        if left == right:
+            return True
+        return not any(left.find_all(exp.Column)) and not any(right.find_all(exp.Column))
+    if isinstance(expr, (exp.Or, exp.And)):
+        return _has_tautology_or_constant_predicate(expr.this) or _has_tautology_or_constant_predicate(
+            expr.expression
+        )
+    return False
+
+
+def _validate_non_tautological_where(where_node: exp.Where | None) -> None:
+    """Reject empty, constant, or tautological WHERE clauses on write statements."""
+    if where_node is None or where_node.this is None:
+        raise SqlValidationError("Write statement must include a valid WHERE condition.")
+    if not any(where_node.find_all(exp.Column)):
+        raise SqlValidationError("WHERE condition must filter by at least one permitted column.")
+    if _has_tautology_or_constant_predicate(where_node.this):
+        raise SqlValidationError(
+            "Tautological or constant WHERE predicates (such as 1=1 or OR TRUE) are forbidden."
+        )
+
+
 def validate_and_compile_write_sql(raw_sql: str, role: RoleType) -> ValidatedWriteSqlPlan:
     """Validate a write SQL AST (INSERT/UPDATE/DELETE) against RBAC write permissions."""
     tree = _precheck_and_parse_single_statement(raw_sql)
@@ -625,8 +660,13 @@ def validate_and_compile_write_sql(raw_sql: str, role: RoleType) -> ValidatedWri
             f"Only INSERT, UPDATE, or DELETE statements are permitted (got {type(tree).__name__})."
         )
 
-    # Check for forbidden functions or nested dangerous nodes (excluding the root write node).
+    if tree.args.get("with") or tree.args.get("with_"):
+        raise SqlValidationError("CTEs (WITH clauses) are forbidden in write statements.")
+
+    # Check for forbidden functions, joins, or nested dangerous nodes (excluding the root write node).
     for node in tree.walk():
+        if isinstance(node, exp.Join) and node.find_ancestor(exp.Select) is None:
+            raise SqlValidationError("Multi-table JOINs are forbidden in write statements.")
         if node is not tree and isinstance(
             node,
             (
@@ -672,6 +712,8 @@ def validate_and_compile_write_sql(raw_sql: str, role: RoleType) -> ValidatedWri
 
     target_columns: set[str] = set()
     if isinstance(tree, exp.Insert):
+        if not isinstance(tree.expression, exp.Values):
+            raise SqlValidationError("INSERT statements must specify explicit VALUES (...).")
         target = tree.this
         if isinstance(target, exp.Schema) and isinstance(target.this, exp.Table):
             table_node = target.this
@@ -685,6 +727,8 @@ def validate_and_compile_write_sql(raw_sql: str, role: RoleType) -> ValidatedWri
         else:
             raise SqlValidationError("INSERT statement must target a valid table.")
     elif isinstance(tree, exp.Update):
+        if tree.args.get("from_") or tree.args.get("from"):
+            raise SqlValidationError("Multi-table UPDATE ... FROM clauses are forbidden.")
         if not isinstance(tree.this, exp.Table):
             raise SqlValidationError("UPDATE statement must target a valid table.")
         table_node = tree.this
@@ -693,14 +737,26 @@ def validate_and_compile_write_sql(raw_sql: str, role: RoleType) -> ValidatedWri
                 target_columns.add(expr.this.name.lower())
         if tree.args.get("where") is None:
             raise SqlValidationError("UPDATE statements must include a WHERE clause.")
+        _validate_non_tautological_where(tree.args.get("where"))
     else:  # exp.Delete
+        if tree.args.get("tables") or tree.args.get("using"):
+            raise SqlValidationError("Multi-table DELETE clauses are forbidden.")
         if not isinstance(tree.this, exp.Table):
             raise SqlValidationError("DELETE statement must target a valid table.")
         table_node = tree.this
         if tree.args.get("where") is None:
             raise SqlValidationError("DELETE statements must include a WHERE clause.")
+        _validate_non_tautological_where(tree.args.get("where"))
+
+    if table_node.db or table_node.catalog:
+        qualifier = ".".join(p for p in (table_node.catalog, table_node.db, table_node.name) if p)
+        raise SqlValidationError(f"Database/schema-qualified table '{qualifier}' is forbidden.")
 
     table_name = (table_node.name or "").lower()
+    if _PREFIXED_TENANT_TABLE_RE.match(table_name):
+        raise SqlValidationError(
+            f"Cross-tenant or direct tenant-prefixed table '{table_name}' is forbidden."
+        )
     if not table_name or table_name in FORBIDDEN_TABLES or table_name not in TABLE_SCHEMAS:
         raise SqlValidationError(f"Target table '{table_name}' is not permitted.")
 
@@ -720,7 +776,14 @@ def validate_and_compile_write_sql(raw_sql: str, role: RoleType) -> ValidatedWri
             )
 
     for ref_table in tree.find_all(exp.Table):
+        if ref_table.db or ref_table.catalog:
+            qualifier = ".".join(p for p in (ref_table.catalog, ref_table.db, ref_table.name) if p)
+            raise SqlValidationError(f"Database/schema-qualified table '{qualifier}' is forbidden.")
         ref_name = (ref_table.name or "").lower()
+        if _PREFIXED_TENANT_TABLE_RE.match(ref_name):
+            raise SqlValidationError(
+                f"Cross-tenant or direct tenant-prefixed table '{ref_name}' is forbidden."
+            )
         if ref_name in FORBIDDEN_TABLES or ref_name not in policy.allowed_tables:
             raise SqlValidationError(
                 f"Role '{role}' is not authorized to reference table '{ref_name}'."
@@ -743,6 +806,13 @@ def validate_and_compile_write_sql(raw_sql: str, role: RoleType) -> ValidatedWri
     for col in tree.find_all(exp.Column):
         if col.find_ancestor(exp.Select) is not None:
             continue
+        if col.db or col.catalog:
+            qualifier = ".".join(p for p in (col.catalog, col.db, col.table, col.name) if p)
+            raise SqlValidationError(f"Database/schema-qualified column '{qualifier}' is forbidden.")
+        if col.table and col.table.lower() not in (table_name, table_alias):
+            raise SqlValidationError(
+                f"Unknown or cross-table qualifier '{col.table}' for column '{col.name}'."
+            )
         col_name = (col.name or "").lower()
         if col_name and col_name not in allowed_target_cols:
             raise SqlValidationError(

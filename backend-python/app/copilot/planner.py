@@ -16,6 +16,7 @@ from app.copilot.field_validation import normalize_write_field_value
 from app.copilot.guardrails import (
     GuardrailViolationError,
     sanitize_copilot_output,
+    validate_no_foreign_tenant_references,
     validate_question_input,
     validate_write_question_input,
 )
@@ -455,6 +456,10 @@ class CopilotPlanner:
             for k, v in raw_values.items()
             if k in TABLE_SCHEMAS[table] and v is not None and str(v).strip()
         }
+        if update_value:
+            validate_no_foreign_tenant_references(update_value, principal.tenant_id)
+        for v in values.values():
+            validate_no_foreign_tenant_references(v, principal.tenant_id)
         if operation == "INSERT" and not values:
             raise GuardrailViolationError(
                 "Blocked by data-integrity guardrail: write prompt must include at least one "
@@ -510,6 +515,8 @@ class CopilotPlanner:
                     matches = _run_lookup(exact_codes=True)
                     if not matches:
                         matches = _run_lookup(exact_codes=False)
+                    if matches:
+                        _, matches = sanitize_copilot_output("", matches, principal.tenant_id)
                     if len(matches) == 1 and "id" in matches[0]:
                         where_clause = f"id = {matches[0]['id']}"
                 except SQLAlchemyError as exc:

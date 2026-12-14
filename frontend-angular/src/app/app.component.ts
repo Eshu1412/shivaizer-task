@@ -154,11 +154,15 @@ export class AppComponent implements OnInit {
       },
       error: (err: HttpErrorResponse) => {
         this.queryLoading.set(false);
+        this.result.set(null);
         const detail =
           typeof err.error?.detail === 'string'
             ? err.error.detail
             : err.message || `Role '${role}' is not authorized for this write operation.`;
         this.queryError.set({ status: err.status || 403, message: detail });
+        if (this.currentUser()?.role === 'ADMIN') {
+          this.loadAuditLogs();
+        }
       },
     });
     return true;
@@ -200,11 +204,15 @@ export class AppComponent implements OnInit {
       },
       error: (err: HttpErrorResponse) => {
         this.queryLoading.set(false);
+        this.result.set(null);
         const detail =
           typeof err.error?.detail === 'string'
             ? err.error.detail
             : err.message || 'Write SQL request failed.';
         this.queryError.set({ status: err.status || 403, message: detail });
+        if (user.role === 'ADMIN') {
+          this.loadAuditLogs();
+        }
       },
     });
   }

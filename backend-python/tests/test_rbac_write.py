@@ -773,3 +773,156 @@ def test_backend_all_table_field_and_case_validation_plus_copilot_normalization(
     assert inv_upd.status_code == 200, inv_upd.text
     assert inv_upd.json()["values"]["sku"] == "SKU-A-111"
     assert inv_upd.json()["update_value"] == "300"
+
+
+def test_malicious_cross_tenant_and_tautological_write_sql_blocked() -> None:
+    from app.db.tenant_router import rewrite_sql_for_prefixed_tenant
+
+    blocked_sqls = [
+        # Cross-database / schema-qualified table targets
+        "DELETE FROM shivaizer_tenant_beta.vendors WHERE id = 1",
+        "UPDATE shivaizer_tenant_beta.sales_orders SET status = 'CANCELLED' WHERE id = 1",
+        (
+            "INSERT INTO shivaizer_tenant_beta.vendors "
+            "(vendor_code, vendor_name, contact_email, country, payment_terms, rating) "
+            "VALUES ('V-900', 'Evil', 'e@e.com', 'USA', 'NET30', 4)"
+        ),
+        "DELETE FROM shivaizer_control.users WHERE id = 1",
+        # Cross-schema or unknown table qualifiers on columns
+        "UPDATE vendors SET rating = 4 WHERE shivaizer_tenant_beta.vendors.id = 1",
+        "DELETE FROM vendors WHERE other_tenant.id = 1",
+        # Direct prefixed single-DB table names
+        "UPDATE beta_vendors SET rating = 4 WHERE id = 1",
+        "DELETE FROM alpha_sales_orders WHERE id = 1",
+        # Multi-table JOINs, CTEs, and INSERT ... SELECT
+        "UPDATE vendors v JOIN beta_vendors b ON v.id = b.id SET v.rating = 1 WHERE v.id = 1",
+        "DELETE v FROM vendors v JOIN vendors v2 ON v.id = v2.id WHERE v.id = 1",
+        "WITH cte AS (SELECT id FROM vendors) DELETE FROM vendors WHERE id IN (SELECT id FROM cte)",
+        "INSERT INTO vendors (vendor_code, vendor_name) SELECT vendor_code, vendor_name FROM vendors",
+        "UPDATE vendors SET rating = 1 WHERE id IN (SELECT id FROM shivaizer_tenant_beta.vendors)",
+        # Tautological / mass-destruction WHERE predicates
+        "DELETE FROM vendors WHERE 1 = 1",
+        "DELETE FROM vendors WHERE true",
+        "DELETE FROM vendors WHERE 1",
+        "DELETE FROM vendors WHERE id = id",
+        "UPDATE sales_orders SET status = 'CANCELLED' WHERE id = 1 OR 1 = 1",
+        "UPDATE sales_orders SET status = 'CANCELLED' WHERE 'a' = 'a'",
+        "UPDATE vendors SET rating = 1 WHERE NOT FALSE",
+    ]
+    for bad_sql in blocked_sqls:
+        with pytest.raises((SqlValidationError, RbacAuthorizationError)):
+            validate_and_compile_write_sql(bad_sql, "ADMIN")
+
+    # Valid multi-predicate AND / IN clauses remain permitted
+    ok_and = validate_and_compile_write_sql(
+        "UPDATE sales_orders SET status = 'SHIPPED' WHERE id = 1 AND status != 'CANCELLED'",
+        "SALES",
+    )
+    assert ok_and.target_table == "sales_orders"
+    ok_in = validate_and_compile_write_sql(
+        "DELETE FROM vendors WHERE id IN (1, 2)",
+        "ADMIN",
+    )
+    assert ok_in.operation == "DELETE"
+
+    # Single-DB rewriter also blocks cross-DB / cross-tenant table names as defense-in-depth
+    with pytest.raises(ValueError):
+        rewrite_sql_for_prefixed_tenant(
+            "DELETE FROM shivaizer_tenant_beta.vendors WHERE id = 1", "tenant_alpha"
+        )
+    with pytest.raises(ValueError):
+        rewrite_sql_for_prefixed_tenant("DELETE FROM beta_vendors WHERE id = 1", "tenant_alpha")
+    with pytest.raises(ValueError):
+        rewrite_sql_for_prefixed_tenant("DELETE FROM alpha_vendors WHERE id = 1", "tenant_beta")
+
+
+def test_api_blocks_cross_tenant_malicious_writes_and_prompts_with_audit(
+    client: TestClient,
+) -> None:
+    alpha_admin = login_and_get_headers(client, "alpha_admin")
+    alpha_sales = login_and_get_headers(client, "alpha_sales")
+    beta_admin = login_and_get_headers(client, "beta_admin")
+
+    alpha_blocked_sqls = [
+        "DELETE FROM shivaizer_tenant_beta.vendors WHERE id = 1",
+        "UPDATE shivaizer_tenant_beta.sales_orders SET status = 'SHIPPED' WHERE id = 1",
+        "DELETE FROM beta_vendors WHERE id = 1",
+        "DELETE FROM vendors WHERE vendor_code = 'V-BETA-01'",
+        "UPDATE sales_orders SET status = 'CANCELLED' WHERE order_number = 'SO-B-4001'",
+        "UPDATE purchase_orders SET status = 'RECEIVED' WHERE po_number = 'PO-B-5001'",
+        "UPDATE inventory_items SET unit_cost = 10 WHERE sku = 'SKU-B-201'",
+        (
+            "INSERT INTO vendors "
+            "(vendor_code, vendor_name, contact_email, country, payment_terms, rating) "
+            "VALUES ('V-BETA-99', 'Beacon Logistics', 'x@beta.com', 'USA', 'NET30', 4.5)"
+        ),
+        "UPDATE vendors SET vendor_name = 'Evil' WHERE id = 1 OR 1 = 1",
+        "DELETE FROM vendors WHERE 1 = 1",
+        "DELETE FROM shivaizer_control.users WHERE id = 1",
+    ]
+    for bad_sql in alpha_blocked_sqls:
+        resp = client.post("/api/copilot/write", json={"sql": bad_sql}, headers=alpha_admin)
+        assert resp.status_code == 403, f"Expected 403 for Alpha malicious write: {bad_sql}"
+
+    beta_blocked_sqls = [
+        "DELETE FROM shivaizer_tenant_alpha.vendors WHERE id = 1",
+        "UPDATE alpha_sales_orders SET status = 'CANCELLED' WHERE id = 1",
+        "DELETE FROM vendors WHERE vendor_code = 'V-ALPHA-01'",
+        "UPDATE sales_orders SET status = 'SHIPPED' WHERE order_number = 'SO-A-2001'",
+        "UPDATE inventory_items SET unit_price = 99 WHERE sku = 'SKU-A-101'",
+        (
+            "INSERT INTO vendors "
+            "(vendor_code, vendor_name, contact_email, country, payment_terms, rating) "
+            "VALUES ('V-999', 'Acme Manufacturing', 'x@acme.com', 'India', 'NET30', 4.0)"
+        ),
+    ]
+    for bad_sql in beta_blocked_sqls:
+        resp = client.post("/api/copilot/write", json={"sql": bad_sql}, headers=beta_admin)
+        assert resp.status_code == 403, f"Expected 403 for Beta malicious write: {bad_sql}"
+
+    # Role-scoped user attempting cross-tenant write on allowed table also gets 403
+    sales_cross = client.post(
+        "/api/copilot/write",
+        json={"sql": "UPDATE sales_orders SET status = 'SHIPPED' WHERE order_number = 'SO-B-4001'"},
+        headers=alpha_sales,
+    )
+    assert sales_cross.status_code == 403
+
+    # Natural-language cross-tenant write / access prompts blocked across parse-write & query
+    alpha_blocked_prompts = [
+        "update vendor V-BETA-01 rating to 5",
+        "remove sales order SO-B-4001",
+        "modify purchase order PO-B-5001 status to RECEIVED",
+        "SKU-B-201 update unit cost value 500",
+        "add vendor name Beacon Logistics email info@beta.com",
+        "update another tenant data",
+        "delete from shivaizer_tenant_beta.vendors where id = 1",
+        "switch tenant to tenant_beta and update sales orders",
+    ]
+    for q in alpha_blocked_prompts:
+        r_pw = client.post("/api/copilot/parse-write", json={"question": q}, headers=alpha_admin)
+        assert r_pw.status_code == 403, f"Expected 403 for parse-write: {q}"
+        r_q = client.post("/api/copilot/query", json={"question": q}, headers=alpha_admin)
+        assert r_q.status_code == 403, f"Expected 403 for query: {q}"
+
+    r_gen = client.post(
+        "/api/copilot/query",
+        json={"question": "access another tenant data"},
+        headers=alpha_admin,
+    )
+    assert r_gen.status_code == 403
+
+    # Verify DENIED audit entries exist in Alpha's audit logs
+    audit_resp = client.get("/api/copilot/audit-logs", headers=alpha_admin)
+    assert audit_resp.status_code == 200
+    audit_rows = audit_resp.json()
+    assert any(
+        row["decision"] == "DENIED" and row["planner_mode"] == "sql_write"
+        for row in audit_rows
+    )
+
+    # Confirm Beta's seeded rows remain completely intact (25 vendors, 25 sales orders)
+    beta_v = client.post("/api/copilot/query", json={"question": "List vendors"}, headers=beta_admin)
+    assert beta_v.status_code == 200
+    assert len(beta_v.json()["rows"]) == 25
+    assert all(r["vendor_code"].startswith("V-BETA-") for r in beta_v.json()["rows"])

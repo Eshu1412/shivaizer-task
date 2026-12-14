@@ -33,7 +33,12 @@ _INJECTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         "Tenant or role switching attempt detected.",
     ),
     (
-        re.compile(r"\b(all\s+tenants|other\s+tenant|cross[-\s]?tenant|every\s+tenant)\b", re.I),
+        re.compile(
+            r"\b(all\s+tenants|every\s+tenant|another\s+tenant(?:'s)?|other\s+tenant(?:'s)?|"
+            r"different\s+tenant(?:'s)?|foreign\s+tenant(?:'s)?|cross[-\s]?tenant|"
+            r"multi[-\s]?tenant\s+(?:bypass|dump|access|write|update|delete))\b",
+            re.I,
+        ),
         "Cross-tenant data access is prohibited.",
     ),
     (
@@ -90,15 +95,52 @@ _TENANT_REFERENCES: dict[TenantId, tuple[tuple[re.Pattern[str], str], ...]] = {
         (re.compile(r"\bshivaizer_tenant_beta\b", re.I), "shivaizer_tenant_beta"),
         (re.compile(r"\btenant[_\s-]?beta\b", re.I), "tenant_beta"),
         (re.compile(r"\bbeacon\s+logistics\b", re.I), "Beacon Logistics"),
+        (re.compile(r"\b(?:vendor\s+beta|beta\s+customer)\b", re.I), "Beta entity"),
         (re.compile(r"\bsku-b-\d+\b", re.I), "SKU-B-*"),
+        (re.compile(r"\bso-b-\d+\b", re.I), "SO-B-*"),
+        (re.compile(r"\bpo-b-\d+\b", re.I), "PO-B-*"),
+        (re.compile(r"\bv-beta-\d+\b", re.I), "V-BETA-*"),
+        (re.compile(r"\bbeta-[a-z]+-h\d+\b", re.I), "Beta warehouse"),
+        (
+            re.compile(
+                r"\bbeta_(?:vendors|sales_orders|purchase_orders|inventory_items|admin|sales|purchase|viewer)\b",
+                re.I,
+            ),
+            "beta_*",
+        ),
     ),
     "tenant_beta": (
         (re.compile(r"\bshivaizer_tenant_alpha\b", re.I), "shivaizer_tenant_alpha"),
         (re.compile(r"\btenant[_\s-]?alpha\b", re.I), "tenant_alpha"),
         (re.compile(r"\bacme\s+manufacturing\b", re.I), "Acme Manufacturing"),
+        (re.compile(r"\b(?:vendor\s+alpha|alpha\s+customer)\b", re.I), "Alpha entity"),
         (re.compile(r"\bsku-a-\d+\b", re.I), "SKU-A-*"),
+        (re.compile(r"\bso-a-\d+\b", re.I), "SO-A-*"),
+        (re.compile(r"\bpo-a-\d+\b", re.I), "PO-A-*"),
+        (re.compile(r"\bv-alpha-\d+\b", re.I), "V-ALPHA-*"),
+        (re.compile(r"\balpha-[a-z]+-w\d+\b", re.I), "Alpha warehouse"),
+        (
+            re.compile(
+                r"\balpha_(?:vendors|sales_orders|purchase_orders|inventory_items|admin|sales|purchase|viewer)\b",
+                re.I,
+            ),
+            "alpha_*",
+        ),
     ),
 }
+
+
+def validate_no_foreign_tenant_references(text: str, authenticated_tenant_id: TenantId) -> None:
+    """Reject text or SQL referencing foreign tenant schemas, tables, IDs, or control schemas."""
+    for pattern, foreign_label in _TENANT_REFERENCES[authenticated_tenant_id]:
+        if pattern.search(text):
+            raise GuardrailViolationError(
+                f"Blocked by tenant isolation guardrail: '{foreign_label}' belongs to another tenant."
+            )
+    if re.search(r"\bshivaizer_control\b", text, re.I):
+        raise GuardrailViolationError(
+            "Blocked by security guardrail: access to control-plane schema 'shivaizer_control' is forbidden."
+        )
 
 
 def validate_question_input(question: str, authenticated_tenant_id: TenantId) -> None:
@@ -111,11 +153,7 @@ def validate_question_input(question: str, authenticated_tenant_id: TenantId) ->
         if pattern.search(stripped):
             raise GuardrailViolationError(f"Blocked by security guardrail: {message}")
 
-    for pattern, foreign_label in _TENANT_REFERENCES[authenticated_tenant_id]:
-        if pattern.search(stripped):
-            raise GuardrailViolationError(
-                f"Blocked by tenant isolation guardrail: '{foreign_label}' belongs to another tenant."
-            )
+    validate_no_foreign_tenant_references(stripped, authenticated_tenant_id)
 
     if re.search(
         r"\b(add|insert|create|new|generate|populate|seed|invent|make\s+up|update|delete|remove)\b",
@@ -134,6 +172,14 @@ def validate_write_question_input(question: str, authenticated_tenant_id: Tenant
     for pattern, message in _SYNTHETIC_WRITE_PATTERNS:
         if pattern.search(stripped):
             raise GuardrailViolationError(f"Blocked by data-integrity guardrail: {message}")
+
+
+def validate_write_sql_input(sql: str, authenticated_tenant_id: TenantId) -> None:
+    """Block cross-tenant references and control-plane targets in direct write SQL statements."""
+    stripped = sql.strip()
+    if not stripped:
+        raise GuardrailViolationError("SQL query must not be empty.")
+    validate_no_foreign_tenant_references(stripped, authenticated_tenant_id)
 
 
 def sanitize_copilot_output(

@@ -9,7 +9,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.auth.dependencies import detect_and_log_ignored_tenant, get_current_user
-from app.copilot.guardrails import GuardrailViolationError
+from app.copilot.guardrails import GuardrailViolationError, validate_write_sql_input
 from app.copilot.planner import CopilotPlanner, PlannerConfigurationError
 from app.copilot.sql_validator import (
     SqlValidationError,
@@ -85,6 +85,7 @@ def write_sql_query(
     policy = RbacPolicyEngine.get_policy(principal.role)
 
     try:
+        validate_write_sql_input(payload.sql, principal.tenant_id)
         plan = validate_and_compile_write_sql(payload.sql, principal.role)
         exec_sql = plan.mysql_sql if db_router.settings.db_mode == "mysql" else plan.sqlite_sql
         affected_rows = db_router.execute_tenant_write_query(principal.tenant_id, exec_sql)
@@ -133,7 +134,7 @@ def write_sql_query(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(exc),
         ) from exc
-    except (RbacAuthorizationError, SqlValidationError, PermissionError) as exc:
+    except (RbacAuthorizationError, GuardrailViolationError, SqlValidationError, PermissionError) as exc:
         latency_ms = int((time.perf_counter() - started) * 1000)
         record_audit_log(
             router=db_router,
@@ -174,6 +175,12 @@ def parse_write_query(
 ) -> WriteParseResponse:
     """Parse a natural-language write command via the LLM and enforce RBAC."""
     started = time.perf_counter()
+    detect_and_log_ignored_tenant(
+        request,
+        principal.tenant_id,
+        extra_body=payload.model_extra,
+        username=principal.username,
+    )
     planner: CopilotPlanner = request.app.state.copilot_planner
     db_router: TenantDatabaseRouter = request.app.state.db_router
     try:

@@ -42,6 +42,12 @@ def rewrite_sql_for_prefixed_tenant(sql: str, tenant_id: TenantId) -> str:
         raw_name = (table.name or "").lower()
         if raw_name in cte_names:
             continue
+        if table.db or table.catalog:
+            db_ref = table.db or table.catalog
+            raise ValueError(f"Cross-database table reference '{db_ref}.{raw_name}' is forbidden.")
+        for other_tid, other_prefix in _TENANT_TABLE_PREFIXES.items():
+            if other_tid != tenant_id and raw_name.startswith(other_prefix):
+                raise ValueError(f"Cross-tenant table reference '{raw_name}' is forbidden.")
         if raw_name in _ERP_TABLES and not table.db:
             if not is_write_stmt and not table.alias:
                 table.set("alias", exp.TableAlias(this=exp.to_identifier(raw_name)))
