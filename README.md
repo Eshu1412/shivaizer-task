@@ -2,7 +2,7 @@
 
 > **Live Demo:** https://shivaizer-task.onrender.com/
 
-Multi-tenant ERP AI Copilot prototype enabling authenticated users across isolated tenants (**Acme Manufacturing / `tenant_alpha`** and **Beacon Logistics / `tenant_beta`**) to query Sales, Purchases, Vendors, and Inventory data in natural language with strict JWT tenant isolation, RBAC, prompt-injection guardrails, and `sqlglot` AST SQL validation.
+Multi-tenant ERP AI Copilot prototype enabling authenticated users across isolated tenants (**Acme Manufacturing / `tenant_alpha`** and **Beacon Logistics / `tenant_beta`**) to query and perform RBAC-authorized writes on Sales, Purchases, Vendors, and Inventory data in natural language or structured SQL with strict JWT tenant isolation, RBAC, prompt-injection/synthetic-data guardrails, field/case validation, and `sqlglot` AST SQL validation.
 
 ## Deliverables File Map
 
@@ -10,7 +10,7 @@ Multi-tenant ERP AI Copilot prototype enabling authenticated users across isolat
 | :--- | :--- | :--- |
 | `schema.sql` | [db/schema.sql](db/schema.sql) | Multi-DB MySQL 8.0 schema (`shivaizer_control`, `shivaizer_tenant_alpha`, `shivaizer_tenant_beta`) + `copilot_ro_*` `SELECT`-only grants |
 | `seed_data.sql` | [db/seed_data.sql](db/seed_data.sql) | 2 tenants, 8 users across 4 roles (`ADMIN`, `SALES`, `PURCHASE`, `VIEWER`), 25 distinct rows per table per tenant |
-| `test_scenarios.md` | [docs/test_scenarios.md](docs/test_scenarios.md) | Tenant isolation, RBAC, and SQL/prompt-injection test matrix + captured `ruff`, `pytest` (`63/63`), and Angular build output |
+| `test_scenarios.md` | [docs/test_scenarios.md](docs/test_scenarios.md) | Tenant isolation, RBAC read/write, field validation, and SQL/prompt-injection test matrix + captured `ruff`, `pytest` (`83/83`), and Angular build output |
 | `candidate_instructions.md` | [docs/candidate_instructions.md](docs/candidate_instructions.md) | Requirements compliance matrix, security architecture, Spring Boot compatibility note, and deployment assumptions |
 | `README.md` | [README.md](README.md) | Setup instructions (local + Docker Compose), demo credentials, verification commands, and Option A/B submission notes |
 | Backend Source & Tests | [backend-python/](backend-python/) | FastAPI API, JWT auth, Tenant DB Router, RBAC Engine, AI Copilot, `sqlglot` AST validator, SQLite bootstrapper, `pytest` suite |
@@ -25,14 +25,15 @@ Angular 19 SPA (:4200, Obsidian & Lime UI)
    ▼
 FastAPI Backend (:8000)
    ├─ Auth & JWT Dependencies (app/auth) ── Ignores & logs client X-Tenant-ID, query & body tenant_id
-   ├─ RBAC Policy Engine (app/rbac/policy.py) ── Table, column (unit_cost/unit_price) & tool allowlists
+   ├─ RBAC Policy Engine (app/rbac/policy.py) ── Table, column (unit_cost/unit_price), tool & write allowlists
    ├─ AI Copilot Engine (app/copilot)
-   │     ├─ guardrails.py    ── Prompt-injection & cross-tenant/secret output checks
-   │     ├─ planner.py       ── mock (offline) or openai_compat (OpenAI / Gemini / Ollama)
-   │     └─ sql_validator.py ── Lexical per-Select sqlglot AST check (SELECT only, no db.*, LIMIT<=100)
+   │     ├─ guardrails.py       ── Prompt-injection, synthetic write & cross-tenant/secret checks
+   │     ├─ planner.py          ── mock / openai_compat query & normalized write-intent parsing (/query, /parse-write)
+   │     ├─ field_validation.py ── Domain & case-sensitivity validation + Copilot value normalization (all 4 tables)
+   │     └─ sql_validator.py    ── Lexical per-Select & RBAC INSERT/UPDATE/DELETE sqlglot AST checks
    └─ TenantDatabaseRouter (app/db/tenant_router.py)
-         ├─ DB_MODE=mysql  ── copilot_ro_alpha -> shivaizer_tenant_alpha / copilot_ro_beta -> shivaizer_tenant_beta
-         └─ DB_MODE=sqlite ── isolated read-only URI files (shivaizer_tenant_alpha.db / _beta.db)
+         ├─ DB_MODE=mysql  ── copilot_ro_alpha -> shivaizer_tenant_alpha / copilot_ro_beta -> shivaizer_tenant_beta (plus tenant write execution)
+         └─ DB_MODE=sqlite ── isolated read-only URIs (?mode=ro) for reads & isolated tenant DB files for RBAC writes
 ```
 
 > **Spring Boot Compatibility**: The stateless JWT claims (`tenant_id`, `role`), per-tenant MySQL schema isolation, and `/api/*` REST contract align directly with Shivaizer's Angular + Java Spring Boot (`AbstractRoutingDataSource`) + Python FastAPI AI microservice architecture. See [docs/candidate_instructions.md](docs/candidate_instructions.md) for the full component mapping and security note.
@@ -96,22 +97,22 @@ The root [Dockerfile](Dockerfile), [.dockerignore](.dockerignore), and [render.y
 
 All 8 accounts are available in the login screen's **Demo Sandbox Accounts** quick-fill drawer:
 
-| Username | Tenant | Role | Allowed Tables / Columns |
+| Username | Tenant | Role | Allowed Tables / Columns & Write Permissions |
 | :--- | :--- | :--- | :--- |
-| `alpha_admin` | Acme Manufacturing (`tenant_alpha`) | `ADMIN` | All 4 tables within Alpha (`SKU-A-*`, `V-ALPHA-*`, `SO-A-*`, `PO-A-*`) |
-| `alpha_sales` | Acme Manufacturing (`tenant_alpha`) | `SALES` | `sales_orders`, `inventory_items` (includes `unit_price`, excludes `unit_cost`) |
-| `alpha_purchase` | Acme Manufacturing (`tenant_alpha`) | `PURCHASE` | `purchase_orders`, `vendors`, `inventory_items` (includes `unit_cost`, excludes `unit_price`) |
-| `alpha_viewer` | Acme Manufacturing (`tenant_alpha`) | `VIEWER` | `inventory_items` stock quantities only (excludes `unit_cost` & `unit_price`) |
-| `beta_admin` | Beacon Logistics (`tenant_beta`) | `ADMIN` | All 4 tables within Beta (`SKU-B-*`, `V-BETA-*`, `SO-B-*`, `PO-B-*`) |
-| `beta_sales` | Beacon Logistics (`tenant_beta`) | `SALES` | `sales_orders`, `inventory_items` within Beta (excludes `unit_cost`) |
-| `beta_purchase` | Beacon Logistics (`tenant_beta`) | `PURCHASE` | `purchase_orders`, `vendors`, `inventory_items` within Beta (excludes `unit_price`) |
-| `beta_viewer` | Beacon Logistics (`tenant_beta`) | `VIEWER` | `inventory_items` stock quantities only within Beta |
+| `alpha_admin` | Acme Manufacturing (`tenant_alpha`) | `ADMIN` | Read & Write (`INSERT`, `UPDATE`, `DELETE`) on all 4 tables within Alpha (`SKU-A-*`, `V-ALPHA-*`, `SO-A-*`, `PO-A-*`) |
+| `alpha_sales` | Acme Manufacturing (`tenant_alpha`) | `SALES` | Read `sales_orders`, `inventory_items` (includes `unit_price`, excludes `unit_cost`); Write (`INSERT`, `UPDATE`) on `sales_orders` |
+| `alpha_purchase` | Acme Manufacturing (`tenant_alpha`) | `PURCHASE` | Read `purchase_orders`, `vendors`, `inventory_items` (includes `unit_cost`, excludes `unit_price`); Write (`INSERT`, `UPDATE`) on `purchase_orders`, `vendors` |
+| `alpha_viewer` | Acme Manufacturing (`tenant_alpha`) | `VIEWER` | Read-only on `inventory_items` stock quantities (excludes `unit_cost` & `unit_price`; no write access) |
+| `beta_admin` | Beacon Logistics (`tenant_beta`) | `ADMIN` | Read & Write (`INSERT`, `UPDATE`, `DELETE`) on all 4 tables within Beta (`SKU-B-*`, `V-BETA-*`, `SO-B-*`, `PO-B-*`) |
+| `beta_sales` | Beacon Logistics (`tenant_beta`) | `SALES` | Read `sales_orders`, `inventory_items` within Beta (excludes `unit_cost`); Write (`INSERT`, `UPDATE`) on `sales_orders` |
+| `beta_purchase` | Beacon Logistics (`tenant_beta`) | `PURCHASE` | Read `purchase_orders`, `vendors`, `inventory_items` within Beta (excludes `unit_price`); Write (`INSERT`, `UPDATE`) on `purchase_orders`, `vendors` |
+| `beta_viewer` | Beacon Logistics (`tenant_beta`) | `VIEWER` | Read-only on `inventory_items` stock quantities within Beta (no write access) |
 
 ## Automated Verification
 
 **Windows PowerShell:**
 ```powershell
-# Backend lint & tests (63 tests)
+# Backend lint & tests (83 tests)
 cd backend-python
 .\.venv\Scripts\ruff.exe check app tests
 .\.venv\Scripts\pytest.exe -v
@@ -159,6 +160,9 @@ Sign out and sign in as a restricted role such as `alpha_sales`. The sidebar **R
 Sign in as `beta_admin` and run **Low Stock Alert**. Only Beacon Logistics (`SKU-B-*`) rows appear, and the **Audit** inspector tab displays audit events strictly scoped to `tenant_beta` (`beta_admin`, `beta_purchase`, etc.) with zero visibility into `tenant_alpha`.
 
 ![Step 5 — Beta Admin Cross-Tenant Isolation and Audit Logs](docs/screenshots/05-beta-admin-audit.png)
+
+### Step 6: Role-Scoped SQL Writes & Validated Form Prefill
+Roles with write access (`ADMIN`, `SALES`, `PURCHASE`) display Read/Write operation badges (`I/U/D` or `I/U`) in the sidebar and expose the **Write Data (RBAC SQL)** panel (`INSERT`, `UPDATE`, `DELETE` per permitted table). Natural-language write prompts (e.g., adding a vendor or updating order status/item cost) route to `/api/copilot/parse-write`, normalize casing cleanly (such as uppercase codes/payment terms/statuses and lowercase email), flag missing or invalid fields inline, and execute only after client-side and backend AST/domain validation against `/api/copilot/write`.
 
 ## Submission Packaging Checklist (Option A)
 When creating a clean source repository or ZIP archive for submission, **include**:
