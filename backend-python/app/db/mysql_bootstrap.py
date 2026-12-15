@@ -126,6 +126,14 @@ def _tenant_ddl(prefix: str) -> tuple[str, ...]:
     )
 
 
+def _rows_to_params(rows: list[tuple[Any, ...]]) -> list[dict[str, Any]]:
+    if not rows:
+        return []
+    width = len(rows[0])
+    keys = tuple(f"c{i}" for i in range(width))
+    return [dict(zip(keys, row, strict=True)) for row in rows]
+
+
 def _seed_tenant_tables(
     engine: Engine,
     prefix: str,
@@ -137,45 +145,51 @@ def _seed_tenant_tables(
     with engine.begin() as conn:
         for ddl in _tenant_ddl(prefix):
             conn.execute(text(ddl))
+        if conn.execute(text(f"SELECT 1 FROM {prefix}vendors LIMIT 1")).first() is not None:
+            return
         conn.execute(
             text(
                 f"""
-                INSERT IGNORE INTO {prefix}vendors
+                INSERT INTO {prefix}vendors
                 (id, vendor_code, vendor_name, contact_email, country, payment_terms, rating)
                 VALUES (:c0, :c1, :c2, :c3, :c4, :c5, :c6)
+                ON DUPLICATE KEY UPDATE id = id
                 """
             ),
-            [dict(zip((f"c{i}" for i in range(7)), row, strict=True)) for row in vendors],
+            _rows_to_params(vendors),
         )
         conn.execute(
             text(
                 f"""
-                INSERT IGNORE INTO {prefix}inventory_items
+                INSERT INTO {prefix}inventory_items
                 (id, sku, item_name, category, quantity_on_hand, reorder_level, unit_cost, unit_price, warehouse_location)
                 VALUES (:c0, :c1, :c2, :c3, :c4, :c5, :c6, :c7, :c8)
+                ON DUPLICATE KEY UPDATE id = id
                 """
             ),
-            [dict(zip((f"c{i}" for i in range(9)), row, strict=True)) for row in inventory],
+            _rows_to_params(inventory),
         )
         conn.execute(
             text(
                 f"""
-                INSERT IGNORE INTO {prefix}sales_orders
+                INSERT INTO {prefix}sales_orders
                 (id, order_number, customer_name, sku, quantity, unit_price, total_amount, status, order_date)
                 VALUES (:c0, :c1, :c2, :c3, :c4, :c5, :c6, :c7, :c8)
+                ON DUPLICATE KEY UPDATE id = id
                 """
             ),
-            [dict(zip((f"c{i}" for i in range(9)), row, strict=True)) for row in sales],
+            _rows_to_params(sales),
         )
         conn.execute(
             text(
                 f"""
-                INSERT IGNORE INTO {prefix}purchase_orders
+                INSERT INTO {prefix}purchase_orders
                 (id, po_number, vendor_id, sku, quantity, unit_cost, total_cost, status, expected_date)
                 VALUES (:c0, :c1, :c2, :c3, :c4, :c5, :c6, :c7, :c8)
+                ON DUPLICATE KEY UPDATE id = id
                 """
             ),
-            [dict(zip((f"c{i}" for i in range(9)), row, strict=True)) for row in purchases],
+            _rows_to_params(purchases),
         )
 
 
@@ -184,23 +198,21 @@ def ensure_mysql_single_database(engine: Engine) -> None:
     with engine.begin() as conn:
         for ddl in _CONTROL_TABLES:
             conn.execute(text(ddl))
-        conn.execute(
-            text(
-                "INSERT IGNORE INTO tenants (tenant_id, tenant_name, schema_name) "
-                "VALUES (:c0, :c1, :c2)"
-            ),
-            [dict(zip(("c0", "c1", "c2"), row, strict=True)) for row in TENANT_SEED_ROWS],
-        )
-        conn.execute(
-            text(
-                "INSERT IGNORE INTO users (username, password_hash, full_name, tenant_id, role, is_active) "
-                "VALUES (:c0, :c1, :c2, :c3, :c4, :c5)"
-            ),
-            [
-                dict(zip(("c0", "c1", "c2", "c3", "c4", "c5"), row, strict=True))
-                for row in USER_SEED_ROWS
-            ],
-        )
+        if conn.execute(text("SELECT 1 FROM tenants LIMIT 1")).first() is None:
+            conn.execute(
+                text(
+                    "INSERT INTO tenants (tenant_id, tenant_name, schema_name) "
+                    "VALUES (:c0, :c1, :c2) ON DUPLICATE KEY UPDATE tenant_id = tenant_id"
+                ),
+                _rows_to_params(TENANT_SEED_ROWS),
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO users (username, password_hash, full_name, tenant_id, role, is_active) "
+                    "VALUES (:c0, :c1, :c2, :c3, :c4, :c5) ON DUPLICATE KEY UPDATE username = username"
+                ),
+                _rows_to_params(USER_SEED_ROWS),
+            )
 
     _seed_tenant_tables(engine, "alpha_", ALPHA_VENDORS, ALPHA_INVENTORY, ALPHA_SALES, ALPHA_PURCHASES)
     _seed_tenant_tables(engine, "beta_", BETA_VENDORS, BETA_INVENTORY, BETA_SALES, BETA_PURCHASES)

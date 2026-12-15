@@ -82,9 +82,9 @@ def write_sql_query(
         username=principal.username,
     )
     db_router: TenantDatabaseRouter = request.app.state.db_router
-    policy = RbacPolicyEngine.get_policy(principal.role)
 
     try:
+        policy = RbacPolicyEngine.get_policy(principal.role)
         validate_write_sql_input(payload.sql, principal.tenant_id)
         plan = validate_and_compile_write_sql(payload.sql, principal.role)
         exec_sql = plan.mysql_sql if db_router.settings.db_mode == "mysql" else plan.sqlite_sql
@@ -185,6 +185,16 @@ def parse_write_query(
     db_router: TenantDatabaseRouter = request.app.state.db_router
     try:
         result = planner.parse_write_intent(principal=principal, question=payload.question)
+        latency_ms = int((time.perf_counter() - started) * 1000)
+        record_audit_log(
+            router=db_router,
+            principal=principal,
+            question=payload.question,
+            decision="ALLOWED",
+            planner_mode="write_parse",
+            latency_ms=latency_ms,
+            row_count=len(result.get("matches") or []),
+        )
         return WriteParseResponse(**result)
     except (RbacAuthorizationError, GuardrailViolationError, PermissionError) as exc:
         latency_ms = int((time.perf_counter() - started) * 1000)
@@ -199,6 +209,11 @@ def parse_write_query(
         )
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(exc),
+        ) from exc
+    except PlannerConfigurationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=str(exc),
         ) from exc
 

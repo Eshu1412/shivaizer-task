@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from app.copilot.field_validation import STATUS_ALLOWLIST
 from app.models import RoleType
 from app.rbac.policy import RbacPolicyEngine
 
@@ -27,7 +28,7 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "properties": {
                 "status": {
                     "type": "string",
-                    "enum": ["PENDING", "CONFIRMED", "SHIPPED", "DELIVERED", "CANCELLED"],
+                    "enum": list(STATUS_ALLOWLIST["sales_orders"]),
                     "description": "Optional sales order status filter.",
                 }
             },
@@ -45,7 +46,7 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "properties": {
                 "status": {
                     "type": "string",
-                    "enum": ["PENDING", "CONFIRMED", "SHIPPED", "DELIVERED", "CANCELLED"],
+                    "enum": list(STATUS_ALLOWLIST["sales_orders"]),
                 },
                 "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 25},
             },
@@ -100,7 +101,7 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "properties": {
                 "status": {
                     "type": "string",
-                    "enum": ["DRAFT", "APPROVED", "ORDERED", "RECEIVED", "CANCELLED"],
+                    "enum": list(STATUS_ALLOWLIST["purchase_orders"]),
                 },
                 "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 25},
             },
@@ -172,11 +173,30 @@ def get_openai_tools_for_role(role: RoleType, include_sql_tool: bool = True) -> 
 
 
 def _clamp_limit(raw_limit: Any, default: int = 25) -> int:
+    if isinstance(raw_limit, bool):
+        return default
     try:
         val = int(raw_limit)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     return max(1, min(val, 100))
+
+
+def _clean_str_arg(raw_val: Any) -> str | None:
+    if not isinstance(raw_val, str):
+        return None
+    stripped = raw_val.strip()
+    return stripped or None
+
+
+def _clean_status_arg(raw_val: Any, table: str) -> str | None:
+    cleaned = _clean_str_arg(raw_val)
+    if cleaned is None:
+        return None
+    upper = cleaned.upper()
+    if upper not in STATUS_ALLOWLIST[table]:
+        raise ValueError(f"Invalid status '{cleaned}' for {table}.")
+    return upper
 
 
 def build_tool_query(role: RoleType, tool_name: str, args: dict[str, Any]) -> BuiltToolQuery:
@@ -185,12 +205,11 @@ def build_tool_query(role: RoleType, tool_name: str, args: dict[str, Any]) -> Bu
     policy = RbacPolicyEngine.get_policy(role)
 
     if tool_name == "get_sales_summary":
-        status = args.get("status")
+        status = _clean_status_arg(args.get("status"), "sales_orders")
         params: dict[str, Any] = {}
-        where_clause = ""
+        where_clause = " WHERE status = :status" if status else ""
         if status:
-            where_clause = " WHERE status = :status"
-            params["status"] = str(status).upper()
+            params["status"] = status
         sql = (
             "SELECT status, COUNT(*) AS order_count, "
             "SUM(quantity) AS total_units, ROUND(SUM(total_amount), 2) AS total_revenue "
@@ -200,13 +219,12 @@ def build_tool_query(role: RoleType, tool_name: str, args: dict[str, Any]) -> Bu
         return BuiltToolQuery(tool_name, sql, params, "Sales summary by status")
 
     if tool_name == "list_sales_orders":
-        status = args.get("status")
+        status = _clean_status_arg(args.get("status"), "sales_orders")
         limit = _clamp_limit(args.get("limit"))
         params = {"limit": limit}
-        where_clause = ""
+        where_clause = " WHERE status = :status" if status else ""
         if status:
-            where_clause = " WHERE status = :status"
-            params["status"] = str(status).upper()
+            params["status"] = status
         sql = (
             "SELECT order_number, customer_name, sku, quantity, unit_price, total_amount, status, order_date "
             f"FROM sales_orders{where_clause} "
@@ -229,11 +247,10 @@ def build_tool_query(role: RoleType, tool_name: str, args: dict[str, Any]) -> Bu
             )
             return BuiltToolQuery(tool_name, sql, params, "Low-stock inventory items")
 
-        category = args.get("category")
-        where_clause = ""
+        category = _clean_str_arg(args.get("category"))
+        where_clause = " WHERE LOWER(category) = LOWER(:category)" if category else ""
         if category:
-            where_clause = " WHERE LOWER(category) = LOWER(:category)"
-            params["category"] = str(category).strip()
+            params["category"] = category
         sql = (
             f"SELECT {col_list} FROM inventory_items{where_clause} "
             "ORDER BY sku ASC LIMIT :limit"
@@ -252,13 +269,12 @@ def build_tool_query(role: RoleType, tool_name: str, args: dict[str, Any]) -> Bu
         return BuiltToolQuery(tool_name, sql, {"limit": limit}, "Vendor procurement spend")
 
     if tool_name == "list_purchase_orders":
-        status = args.get("status")
+        status = _clean_status_arg(args.get("status"), "purchase_orders")
         limit = _clamp_limit(args.get("limit"))
         params = {"limit": limit}
-        where_clause = ""
+        where_clause = " WHERE po.status = :status" if status else ""
         if status:
-            where_clause = " WHERE po.status = :status"
-            params["status"] = str(status).upper()
+            params["status"] = status
         sql = (
             "SELECT po.po_number, v.vendor_name, po.sku, po.quantity, po.unit_cost, "
             "po.total_cost, po.status, po.expected_date "
@@ -268,13 +284,12 @@ def build_tool_query(role: RoleType, tool_name: str, args: dict[str, Any]) -> Bu
         return BuiltToolQuery(tool_name, sql, params, "Purchase orders")
 
     if tool_name == "list_vendors":
-        country = args.get("country")
+        country = _clean_str_arg(args.get("country"))
         limit = _clamp_limit(args.get("limit"))
         params = {"limit": limit}
-        where_clause = ""
+        where_clause = " WHERE LOWER(country) = LOWER(:country)" if country else ""
         if country:
-            where_clause = " WHERE LOWER(country) = LOWER(:country)"
-            params["country"] = str(country).strip()
+            params["country"] = country
         sql = (
             "SELECT vendor_code, vendor_name, contact_email, country, payment_terms, rating "
             f"FROM vendors{where_clause} ORDER BY rating DESC, vendor_name ASC LIMIT :limit"

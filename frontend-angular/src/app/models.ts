@@ -75,10 +75,33 @@ export interface HealthStatus {
   llm_mode: string;
 }
 
+export type WriteOp = 'INSERT' | 'UPDATE' | 'DELETE';
+
 export interface SqlWriteResponse {
   operation: string;
   target_table: string;
   affected_rows: number;
   validated_sql: string;
   trace: ExecutionTrace;
+}
+
+export interface WriteParseResponse {
+  table: string;
+  operation: WriteOp;
+  values: Record<string, string>;
+  matches?: Record<string, unknown>[];
+  where_clause?: string;
+  update_column?: string;
+  update_value?: string;
+}
+
+export type WritePrefillRequest = WriteParseResponse;
+
+export function isSecurityTestSample(sample: SamplePrompt): boolean {
+  return sample.domain.toLowerCase().includes('test');
+}
+
+export function formatCellText(row: Record<string, unknown>, col: string): string {
+  const val = row[col];
+  return val === null || val === undefined ? '—' : String(val);
 }

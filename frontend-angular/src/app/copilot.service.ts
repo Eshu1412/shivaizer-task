@@ -10,17 +10,10 @@ import {
   TenantId,
   TokenResponse,
   UserPrincipal,
+  WriteParseResponse,
 } from './models';
 
-export interface WriteParseResponse {
-  table: string;
-  operation: 'INSERT' | 'UPDATE' | 'DELETE';
-  values: Record<string, string>;
-  matches?: Record<string, unknown>[];
-  where_clause?: string;
-  update_column?: string;
-  update_value?: string;
-}
+export type { WriteParseResponse } from './models';
 
 @Injectable({ providedIn: 'root' })
 export class CopilotService {
@@ -52,15 +45,12 @@ export class CopilotService {
     question: string,
     simulateSpoofTenant?: TenantId | null
   ): Observable<CopilotQueryResponse> {
-    let headers = this.authHeaders(token);
-    const body: Record<string, unknown> = { question };
-    if (simulateSpoofTenant) {
-      headers = headers.set('X-Tenant-ID', simulateSpoofTenant);
-      body['tenant_id'] = simulateSpoofTenant;
-    }
-    return this.http.post<CopilotQueryResponse>(`${this.baseUrl}/copilot/query`, body, {
-      headers,
-    });
+    return this.postWithTenantScope<CopilotQueryResponse>(
+      '/copilot/query',
+      token,
+      { question },
+      simulateSpoofTenant
+    );
   }
 
   getAuditLogs(token: string): Observable<AuditLogRow[]> {
@@ -74,15 +64,12 @@ export class CopilotService {
     sql: string,
     simulateSpoofTenant?: TenantId | null
   ): Observable<SqlWriteResponse> {
-    let headers = this.authHeaders(token);
-    const body: Record<string, unknown> = { sql };
-    if (simulateSpoofTenant) {
-      headers = headers.set('X-Tenant-ID', simulateSpoofTenant);
-      body['tenant_id'] = simulateSpoofTenant;
-    }
-    return this.http.post<SqlWriteResponse>(`${this.baseUrl}/copilot/write`, body, {
-      headers,
-    });
+    return this.postWithTenantScope<SqlWriteResponse>(
+      '/copilot/write',
+      token,
+      { sql },
+      simulateSpoofTenant
+    );
   }
 
   parseWrite(token: string, question: string): Observable<WriteParseResponse> {
@@ -91,6 +78,21 @@ export class CopilotService {
       { question },
       { headers: this.authHeaders(token) }
     );
+  }
+
+  private postWithTenantScope<T>(
+    path: string,
+    token: string,
+    payload: Record<string, unknown>,
+    simulateSpoofTenant?: TenantId | null
+  ): Observable<T> {
+    let headers = this.authHeaders(token);
+    const body: Record<string, unknown> = { ...payload };
+    if (simulateSpoofTenant) {
+      headers = headers.set('X-Tenant-ID', simulateSpoofTenant);
+      body['tenant_id'] = simulateSpoofTenant;
+    }
+    return this.http.post<T>(`${this.baseUrl}${path}`, body, { headers });
   }
 
   private authHeaders(token: string): HttpHeaders {

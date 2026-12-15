@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -14,27 +15,15 @@ from app.copilot.router import router as copilot_router
 from app.db.tenant_router import TenantDatabaseRouter
 
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    settings = get_settings()
-    db_router = TenantDatabaseRouter(settings)
-    app.state.db_router = db_router
-    app.state.copilot_planner = CopilotPlanner(settings, db_router)
-    try:
-        yield
-    finally:
-        db_router.close()
-
-
 def create_app(settings_override: Settings | None = None) -> FastAPI:
     """Create and configure the FastAPI application."""
     settings = settings_override or get_settings()
 
     @asynccontextmanager
-    async def custom_lifespan(app: FastAPI):
+    async def lifespan(application: FastAPI):
         db_router = TenantDatabaseRouter(settings)
-        app.state.db_router = db_router
-        app.state.copilot_planner = CopilotPlanner(settings, db_router)
+        application.state.db_router = db_router
+        application.state.copilot_planner = CopilotPlanner(settings, db_router)
         try:
             yield
         finally:
@@ -43,33 +32,40 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     app = FastAPI(
         title="Shivaizer ERP AI Copilot API",
         version="1.0.0",
-        lifespan=custom_lifespan if settings_override else lifespan,
+        lifespan=lifespan,
     )
+    if settings_override is not None:
+        app.dependency_overrides[get_settings] = lambda: settings_override
+
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_origin_list(),
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type", "X-Tenant-ID"],
     )
     app.include_router(auth_router)
     app.include_router(copilot_router)
 
     @app.get("/api/health")
-    def health(cfg: Settings = Depends(lambda: settings)) -> dict[str, str]:
+    def health(cfg: Settings = Depends(get_settings)) -> dict[str, str]:
         return {"status": "ok", "db_mode": cfg.db_mode, "llm_mode": cfg.llm_mode}
 
     static_dir = settings.resolved_static_dir()
     if static_dir is not None and static_dir.is_dir():
-        index_file = (static_dir / "index.html").resolve()
+        resolved_static = static_dir.resolve()
+        index_file = (resolved_static / "index.html").resolve()
 
         @app.get("/{full_path:path}", include_in_schema=False)
         def serve_spa(full_path: str) -> FileResponse:
             if full_path == "api" or full_path.startswith("api/"):
                 raise HTTPException(status_code=404, detail="Not Found")
             if full_path:
-                candidate = (static_dir / full_path).resolve()
-                if candidate.is_file() and candidate.is_relative_to(static_dir):
+                req_parts = Path(full_path).parts
+                if any(part.startswith(".") and part != ".well-known" for part in req_parts):
+                    raise HTTPException(status_code=404, detail="Not Found")
+                candidate = (resolved_static / full_path).resolve()
+                if candidate.is_file() and candidate.is_relative_to(resolved_static):
                     return FileResponse(candidate)
             if index_file.is_file():
                 return FileResponse(index_file)

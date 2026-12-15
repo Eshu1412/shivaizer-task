@@ -1,11 +1,11 @@
-import { CommonModule } from '@angular/common';
 import { Component, computed, input } from '@angular/core';
 import { CopilotQueryResponse, UserPrincipal } from '../../models';
+import { getAllowedTablesForRole } from '../../rbac-policy';
 
 @Component({
   selector: 'app-telemetry-strip',
   standalone: true,
-  imports: [CommonModule],
+  imports: [],
   templateUrl: './telemetry-strip.component.html',
   styleUrl: './telemetry-strip.component.css',
 })
@@ -14,16 +14,7 @@ export class TelemetryStripComponent {
   readonly result = input<CopilotQueryResponse | null>(null);
   readonly errorStatus = input<number | null>(null);
 
-  readonly allowedDomainCount = computed(() => {
-    switch (this.user().role) {
-      case 'ADMIN':
-        return 4;
-      case 'PURCHASE':
-        return 3;
-      case 'SALES':
-        return 2;
-      default:
-        return 1;
-    }
-  });
+  readonly allowedDomainCount = computed(
+    () => getAllowedTablesForRole(this.user().role).length
+  );
 }

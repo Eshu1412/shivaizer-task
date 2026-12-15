@@ -1,7 +1,7 @@
-import { CommonModule } from '@angular/common';
 import { Component, ElementRef, computed, effect, input, output, signal, untracked, viewChild } from '@angular/core';
 import { FormsModule } from '@angular/forms';
-import { RoleType } from '../../models';
+import { RoleType, WriteOp, WritePrefillRequest } from '../../models';
+import { getWriteOpsForRole, getWriteTablesForRole } from '../../rbac-policy';
 
 export interface TableFieldSpec {
   name: string;
@@ -10,8 +10,6 @@ export interface TableFieldSpec {
   placeholder: string;
   required: boolean;
 }
-
-type WriteOp = 'INSERT' | 'UPDATE' | 'DELETE';
 
 const TABLE_FIELDS: Record<string, TableFieldSpec[]> = {
   vendors: [
@@ -67,26 +65,15 @@ const CAPITALIZED_NAME_FIELDS = new Set([
   'warehouse_location',
 ]);
 
-const ROLE_WRITE_TABLES: Record<RoleType, string[]> = {
-  ADMIN: ['sales_orders', 'purchase_orders', 'vendors', 'inventory_items'],
-  SALES: ['sales_orders'],
-  PURCHASE: ['purchase_orders', 'vendors'],
-  VIEWER: [],
-};
-
-const ROLE_WRITE_OPS: Record<RoleType, WriteOp[]> = {
-  ADMIN: ['INSERT', 'UPDATE', 'DELETE'],
-  SALES: ['INSERT', 'UPDATE'],
-  PURCHASE: ['INSERT', 'UPDATE'],
-  VIEWER: [],
-};
-
 const COUNTRY_ALIASES: Record<string, string> = {
   ind: 'IN',
   usa: 'US',
   'united state of america': 'US',
   'united states of america': 'US',
   'united states': 'US',
+  turkey: 'TR',
+  turkiye: 'TR',
+  'czech republic': 'CZ',
   uk: 'GB',
   gbr: 'GB',
   uae: 'AE',
@@ -107,50 +94,52 @@ const COUNTRY_ALIASES: Record<string, string> = {
   zaf: 'ZA',
 };
 
-function isValidCountry(raw: string): boolean {
-  const normalized = raw.trim().toLowerCase().replace(/\s+/g, ' ');
-  if (!normalized || !/^[a-z\s.-]{2,64}$/.test(normalized)) return false;
-  if (COUNTRY_ALIASES[normalized]) return true;
+let cachedCountryTokens: Set<string> | null = null;
+let countryLookupUnavailable = false;
+
+function getValidCountryTokens(): Set<string> | null {
+  if (cachedCountryTokens) return cachedCountryTokens;
+  if (countryLookupUnavailable) return null;
   try {
     const regionNames = new Intl.DisplayNames(['en'], { type: 'region' });
-    // Check all ISO 3166-1 alpha-2 combinations AA..ZZ
+    const tokens = new Set<string>(Object.keys(COUNTRY_ALIASES));
     for (let i = 65; i <= 90; i++) {
       for (let j = 65; j <= 90; j++) {
         const code = String.fromCharCode(i, j);
         const name = regionNames.of(code);
         if (name && name !== code && !/^unknown region$/i.test(name)) {
-          if (code.toLowerCase() === normalized || name.toLowerCase() === normalized) {
-            return true;
-          }
+          tokens.add(code.toLowerCase());
+          tokens.add(name.toLowerCase());
         }
       }
     }
-    return false;
+    cachedCountryTokens = tokens;
+    return cachedCountryTokens;
   } catch {
-    return /^[a-z\s]{2,64}$/.test(normalized);
+    countryLookupUnavailable = true;
+    return null;
   }
+}
+
+function isValidCountry(raw: string): boolean {
+  const normalized = raw.trim().toLowerCase().replace(/\s+/g, ' ');
+  if (!normalized || !/^[a-z\s.-]{2,64}$/.test(normalized)) return false;
+  if (COUNTRY_ALIASES[normalized]) return true;
+  const tokens = getValidCountryTokens();
+  return tokens ? tokens.has(normalized) : /^[a-z\s]{2,64}$/.test(normalized);
 }
 
 @Component({
   selector: 'app-write-sql-panel',
   standalone: true,
-  imports: [CommonModule, FormsModule],
+  imports: [FormsModule],
   templateUrl: './write-sql-panel.component.html',
   styleUrl: './write-sql-panel.component.css',
 })
 export class WriteSqlPanelComponent {
   readonly role = input.required<RoleType>();
   readonly loading = input<boolean>(false);
-  readonly prefill = input<{
-    table: string;
-    operation: WriteOp;
-    values: Record<string, string>;
-    matches?: Record<string, unknown>[];
-    where_clause?: string;
-    update_column?: string;
-    update_value?: string;
-    seq: number;
-  } | null>(null);
+  readonly prefill = input<WritePrefillRequest | null>(null);
   readonly submitWrite = output<string>();
 
   readonly expanded = signal(false);
@@ -168,8 +157,8 @@ export class WriteSqlPanelComponent {
   readonly matchingRows = signal<Record<string, unknown>[]>([]);
   private readonly errorSummaryRef = viewChild<ElementRef<HTMLDivElement>>('errorSummary');
 
-  readonly allowedTables = computed(() => ROLE_WRITE_TABLES[this.role()] ?? []);
-  readonly allowedOps = computed(() => ROLE_WRITE_OPS[this.role()] ?? []);
+  readonly allowedTables = computed(() => getWriteTablesForRole(this.role()));
+  readonly allowedOps = computed(() => getWriteOpsForRole(this.role()));
   readonly canWrite = computed(() => this.allowedTables().length > 0);
 
   readonly activeFields = computed<TableFieldSpec[]>(
@@ -195,10 +184,10 @@ export class WriteSqlPanelComponent {
   });
 
   constructor() {
-    effect(
-      () => {
-        const tables = this.allowedTables();
-        const ops = this.allowedOps();
+    effect(() => {
+      const tables = this.allowedTables();
+      const ops = this.allowedOps();
+      untracked(() => {
         if (tables.length > 0 && !tables.includes(this.selectedTable())) {
           this.selectedTable.set(tables[0]);
           this.resetFormState();
@@ -206,99 +195,60 @@ export class WriteSqlPanelComponent {
         if (ops.length > 0 && !ops.includes(this.selectedOp())) {
           this.selectedOp.set(ops[0]);
         }
-      },
-      { allowSignalWrites: true }
-    );
+      });
+    });
 
-    effect(
-      () => {
-        const req = this.prefill();
-        if (!req) return;
-        untracked(() => {
-          this.expanded.set(true);
-          if (this.allowedTables().includes(req.table)) {
-            this.selectedTable.set(req.table);
-            this.selectedOp.set(req.operation);
-            this.fieldValues.set({ ...req.values });
-            this.promptedFieldNames.set(null);
-            this.matchingRows.set(req.matches ?? []);
-            this.whereClause.set(req.where_clause ?? '');
-            this.validationError.set(null);
-            this.missingFields.set([]);
-            this.fieldErrors.set({});
+    effect(() => {
+      const req = this.prefill();
+      if (!req) return;
+      untracked(() => {
+        if (!this.allowedTables().includes(req.table)) {
+          return;
+        }
+        this.expanded.set(true);
+        this.selectedTable.set(req.table);
+        this.selectedOp.set(req.operation);
+        this.fieldValues.set({ ...req.values });
+        this.promptedFieldNames.set(null);
+        this.matchingRows.set(req.matches ?? []);
+        this.whereClause.set(req.where_clause ?? '');
+        this.validationError.set(null);
+        this.missingFields.set([]);
+        this.fieldErrors.set({});
 
-            if (req.operation === 'INSERT') {
-              const tableFields = TABLE_FIELDS[req.table] ?? [];
-              const missingOrInvalid: string[] = [];
-              const nextErrors: Record<string, string> = {};
-              const invalidMsgs: string[] = [];
+        const tableFields = TABLE_FIELDS[req.table] ?? [];
+        if (req.operation === 'INSERT') {
+          this.applyInsertValidation(req.table, tableFields, req.values, true);
+          return;
+        }
 
-              for (const f of tableFields) {
-                const val = String(req.values[f.name] ?? '').trim();
-                const err = this.validateFieldValue(f, val);
-                if (err) {
-                  missingOrInvalid.push(f.name);
-                  nextErrors[f.name] = err;
-                  if (val) invalidMsgs.push(err);
-                }
-              }
-
-              this.fieldErrors.set(nextErrors);
-              this.missingFields.set(missingOrInvalid);
-              if (missingOrInvalid.length > 0) {
-                this.promptedFieldNames.set(missingOrInvalid);
-                const missingOnly = missingOrInvalid.filter(
-                  (name) => !String(req.values[name] ?? '').trim()
-                );
-                const parts: string[] = [];
-                if (missingOnly.length > 0) {
-                  parts.push(`Missing required input values: ${missingOnly.join(', ')}`);
-                }
-                if (invalidMsgs.length > 0) {
-                  parts.push(invalidMsgs.join('; '));
-                }
-                this.validationError.set(
-                  `Incomplete or invalid input for ${req.table}. ${parts.join('. ')}.`
-                );
-              }
-            } else {
-              const tableFields = TABLE_FIELDS[req.table] ?? [];
-              if (req.operation === 'UPDATE') {
-                const targetCol =
-                  req.update_column && tableFields.some((f) => f.name === req.update_column)
-                    ? req.update_column
-                    : (tableFields[0]?.name ?? '');
-                this.updateColumn.set(targetCol);
-                this.updateValue.set(req.update_value ?? '');
-                if (req.update_value) {
-                  this.onUpdateValueBlur();
-                }
-              }
-              const matches = req.matches ?? [];
-              if (matches.length === 0) {
-                const msg = `No matching records found in ${req.table}. Enter a WHERE condition (e.g. id = 1) to proceed.`;
-                this.missingFields.update((prev) =>
-                  prev.includes('whereClause') ? prev : [...prev, 'whereClause']
-                );
-                this.fieldErrors.update((prev) => ({ ...prev, whereClause: msg }));
-                this.validationError.set(msg);
-              } else if (matches.length > 1 && !req.where_clause) {
-                const msg = `Found ${matches.length} matching records in ${req.table}. Select a record below to target its ID.`;
-                this.missingFields.update((prev) =>
-                  prev.includes('whereClause') ? prev : [...prev, 'whereClause']
-                );
-                this.fieldErrors.update((prev) => ({
-                  ...prev,
-                  whereClause: 'Select a matching record below or enter WHERE Condition',
-                }));
-                this.validationError.set(msg);
-              }
-            }
+        if (req.operation === 'UPDATE') {
+          const targetCol =
+            req.update_column && tableFields.some((f) => f.name === req.update_column)
+              ? req.update_column
+              : (tableFields[0]?.name ?? '');
+          this.updateColumn.set(targetCol);
+          this.updateValue.set(req.update_value ?? '');
+          if (req.update_value) {
+            this.onUpdateValueBlur();
           }
-        });
-      },
-      { allowSignalWrites: true }
-    );
+        }
+
+        const matches = req.matches ?? [];
+        if (matches.length === 0) {
+          const msg = `No matching records found in ${req.table}. Enter a WHERE condition (e.g. id = 1) to proceed.`;
+          this.setSimpleFieldError('whereClause', msg);
+          this.validationError.set(msg);
+        } else if (matches.length > 1 && !req.where_clause) {
+          const msg = `Found ${matches.length} matching records in ${req.table}. Select a record below to target its ID.`;
+          this.setSimpleFieldError(
+            'whereClause',
+            'Select a matching record below or enter WHERE Condition'
+          );
+          this.validationError.set(msg);
+        }
+      });
+    });
   }
 
   onTableChange(table: string): void {
@@ -321,17 +271,10 @@ export class WriteSqlPanelComponent {
   setFieldValue(name: string, value: unknown): void {
     const strVal = value == null ? '' : String(value);
     this.fieldValues.update((prev) => ({ ...prev, [name]: strVal }));
-    if (this.missingFields().includes(name) && strVal.trim()) {
-      this.missingFields.update((prev) => prev.filter((f) => f !== name));
-    }
-    if (this.fieldErrors()[name]) {
+    if (this.fieldErrors()[name] || this.missingFields().includes(name)) {
       const spec = this.activeFields().find((f) => f.name === name);
-      if (spec && !this.validateFieldValue(spec, strVal)) {
-        this.fieldErrors.update((prev) => {
-          const next = { ...prev };
-          delete next[name];
-          return next;
-        });
+      if (spec) {
+        this.setSimpleFieldError(name, this.validateFieldValue(spec, strVal));
       }
     }
   }
@@ -385,23 +328,15 @@ export class WriteSqlPanelComponent {
       this.missingFields.update((prev) => (prev.includes(key) ? prev : [...prev, key]));
     } else {
       this.missingFields.update((prev) => prev.filter((f) => f !== key));
+      if (Object.keys(this.fieldErrors()).length === 0 && this.missingFields().length === 0) {
+        this.validationError.set(null);
+      }
     }
   }
 
   onFieldBlur(field: TableFieldSpec): void {
     const val = this.fieldValues()[field.name] ?? '';
-    const err = this.validateFieldValue(field, val);
-    this.fieldErrors.update((prev) => {
-      const next = { ...prev };
-      if (err) next[field.name] = err;
-      else delete next[field.name];
-      return next;
-    });
-    if (err) {
-      this.missingFields.update((prev) => (prev.includes(field.name) ? prev : [...prev, field.name]));
-    } else {
-      this.missingFields.update((prev) => prev.filter((f) => f !== field.name));
-    }
+    this.setSimpleFieldError(field.name, this.validateFieldValue(field, val));
   }
 
   private validateFieldValue(f: TableFieldSpec, raw: unknown): string | null {
@@ -413,7 +348,7 @@ export class WriteSqlPanelComponent {
 
     if (f.type === 'number') {
       const num = Number(val);
-      if (Number.isNaN(num)) {
+      if (!Number.isFinite(num)) {
         return `${f.label} must be a valid number`;
       }
       if (f.name === 'rating' && (num < 0 || num > 5)) {
@@ -559,7 +494,7 @@ export class WriteSqlPanelComponent {
     return `'${escaped}'`;
   }
 
-  onSubmit(focusError = true): void {
+  onSubmit(): void {
     if (!this.canWrite() || this.loading()) return;
 
     const table = this.selectedTable();
@@ -568,51 +503,15 @@ export class WriteSqlPanelComponent {
 
     if (op === 'INSERT') {
       const values = this.fieldValues();
-      const missing: string[] = [];
-      const badFields: string[] = [];
-      const invalid: string[] = [];
-      const nextErrors: Record<string, string> = {};
-
-      for (const f of fields) {
-        const val = String(values[f.name] ?? '').trim();
-        const err = this.validateFieldValue(f, val);
-        if (err) {
-          nextErrors[f.name] = err;
-          if (f.required && !val) {
-            missing.push(f.name);
-          } else {
-            badFields.push(f.name);
-            invalid.push(err);
-          }
-        }
-      }
-
-      this.fieldErrors.set(nextErrors);
-      if (missing.length > 0 || invalid.length > 0) {
-        this.missingFields.set([...new Set([...missing, ...badFields])]);
-        const parts: string[] = [];
-        if (missing.length > 0) {
-          parts.push(`Missing required input values: ${missing.join(', ')}`);
-        }
-        if (invalid.length > 0) {
-          parts.push(invalid.join('; '));
-        }
-        this.validationError.set(
-          `Incomplete or invalid input for ${table}. ${parts.join('. ')}.`
-        );
-        if (focusError) {
-          queueMicrotask(() => this.errorSummaryRef()?.nativeElement.focus());
-        }
+      if (!this.applyInsertValidation(table, fields, values, false)) {
+        queueMicrotask(() => this.errorSummaryRef()?.nativeElement.focus());
         return;
       }
-
       const colsSql = fields.map((f) => f.name).join(', ');
       const valsSql = fields
         .map((f) => this.formatSqlValue(values[f.name] ?? '', f.type))
         .join(', ');
-      this.validationError.set(null);
-      this.missingFields.set([]);
-      this.fieldErrors.set({});
+      this.clearValidationState();
       this.submitWrite.emit(`INSERT INTO ${table} (${colsSql}) VALUES (${valsSql})`);
       return;
     }
@@ -621,13 +520,14 @@ export class WriteSqlPanelComponent {
       const col = this.updateColumn().trim();
       const val = this.updateValue().trim();
       const where = this.whereClause().trim();
+      const spec = fields.find((f) => f.name === col);
       const missing: string[] = [];
       const nextErrors: Record<string, string> = {};
+
       if (!col) {
         missing.push('updateColumn');
         nextErrors['updateColumn'] = 'Target column is required';
       }
-      const spec = fields.find((f) => f.name === col);
       const valErr = !val
         ? 'New Value is required'
         : spec
@@ -645,18 +545,12 @@ export class WriteSqlPanelComponent {
       this.fieldErrors.set(nextErrors);
       if (missing.length > 0) {
         this.missingFields.set(missing);
-        this.validationError.set(
-          Object.values(nextErrors).join('; ') + '.'
-        );
-        if (focusError) {
-          queueMicrotask(() => this.errorSummaryRef()?.nativeElement.focus());
-        }
+        this.validationError.set(Object.values(nextErrors).join('; ') + '.');
+        queueMicrotask(() => this.errorSummaryRef()?.nativeElement.focus());
         return;
       }
 
-      this.validationError.set(null);
-      this.missingFields.set([]);
-      this.fieldErrors.set({});
+      this.clearValidationState();
       const formatted = this.formatSqlValue(val, spec?.type ?? 'text');
       this.submitWrite.emit(`UPDATE ${table} SET ${col} = ${formatted} WHERE ${where}`);
       return;
@@ -668,14 +562,65 @@ export class WriteSqlPanelComponent {
       this.missingFields.set(['whereClause']);
       this.fieldErrors.set({ whereClause: 'WHERE Condition is required' });
       this.validationError.set('DELETE requires a WHERE condition to prevent full-table deletion.');
-      if (focusError) {
-        queueMicrotask(() => this.errorSummaryRef()?.nativeElement.focus());
-      }
+      queueMicrotask(() => this.errorSummaryRef()?.nativeElement.focus());
       return;
     }
+    this.clearValidationState();
+    this.submitWrite.emit(`DELETE FROM ${table} WHERE ${where}`);
+  }
+
+  private clearValidationState(): void {
     this.validationError.set(null);
     this.missingFields.set([]);
     this.fieldErrors.set({});
-    this.submitWrite.emit(`DELETE FROM ${table} WHERE ${where}`);
+  }
+
+  private applyInsertValidation(
+    table: string,
+    fields: TableFieldSpec[],
+    values: Record<string, string>,
+    trackPromptedFields: boolean
+  ): boolean {
+    const flaggedFields: string[] = [];
+    const missingNames: string[] = [];
+    const invalidMsgs: string[] = [];
+    const nextErrors: Record<string, string> = {};
+
+    for (const f of fields) {
+      const val = String(values[f.name] ?? '').trim();
+      const err = this.validateFieldValue(f, val);
+      if (err) {
+        flaggedFields.push(f.name);
+        nextErrors[f.name] = err;
+        if (f.required && !val) {
+          missingNames.push(f.name);
+        } else {
+          invalidMsgs.push(err);
+        }
+      }
+    }
+
+    this.fieldErrors.set(nextErrors);
+    if (flaggedFields.length === 0) {
+      this.missingFields.set([]);
+      this.validationError.set(null);
+      return true;
+    }
+
+    this.missingFields.set(flaggedFields);
+    if (trackPromptedFields) {
+      this.promptedFieldNames.set(flaggedFields);
+    }
+    const parts: string[] = [];
+    if (missingNames.length > 0) {
+      parts.push(`Missing required input values: ${missingNames.join(', ')}`);
+    }
+    if (invalidMsgs.length > 0) {
+      parts.push(invalidMsgs.join('; '));
+    }
+    this.validationError.set(
+      `Incomplete or invalid input for ${table}. ${parts.join('. ')}.`
+    );
+    return false;
   }
 }

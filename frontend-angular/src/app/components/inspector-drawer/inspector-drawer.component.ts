@@ -1,6 +1,15 @@
-import { CommonModule } from '@angular/common';
-import { Component, computed, effect, input, output, signal, untracked } from '@angular/core';
-import { AuditLogRow, CopilotQueryResponse, RoleType, UserPrincipal } from '../../models';
+import { Component, DestroyRef, computed, effect, inject, input, output, signal, untracked } from '@angular/core';
+import {
+  AuditLogRow,
+  CopilotQueryResponse,
+  RoleType,
+  UserPrincipal,
+  formatCellText,
+} from '../../models';
+import {
+  getAllowedTablesForRole,
+  getRestrictedColumnsForRole,
+} from '../../rbac-policy';
 
 type InspectorTab = 'trace' | 'sql' | 'row' | 'audit';
 
@@ -15,7 +24,7 @@ const SQL_KEYWORD_RE =
 @Component({
   selector: 'app-inspector-drawer',
   standalone: true,
-  imports: [CommonModule],
+  imports: [],
   templateUrl: './inspector-drawer.component.html',
   styleUrl: './inspector-drawer.component.css',
 })
@@ -33,39 +42,24 @@ export class InspectorDrawerComponent {
   readonly activeTab = signal<InspectorTab>('trace');
   readonly copied = signal(false);
 
-  readonly fallbackAllowedTables = computed<string[]>(() => {
-    switch (this.role()) {
-      case 'ADMIN':
-        return ['inventory_items', 'purchase_orders', 'sales_orders', 'vendors'];
-      case 'PURCHASE':
-        return ['inventory_items', 'purchase_orders', 'vendors'];
-      case 'SALES':
-        return ['inventory_items', 'sales_orders'];
-      default:
-        return ['inventory_items'];
-    }
-  });
+  readonly fallbackAllowedTables = computed<string[]>(() => [
+    ...getAllowedTablesForRole(this.role()),
+  ].sort());
 
-  readonly fallbackRestrictedCols = computed<string[]>(() => {
-    switch (this.role()) {
-      case 'ADMIN':
-        return [];
-      case 'SALES':
-        return ['purchase_orders.*', 'vendors.*', 'inventory_items.unit_cost'];
-      case 'PURCHASE':
-        return ['sales_orders.*', 'inventory_items.unit_price'];
-      default:
-        return [
-          'sales_orders.*',
-          'purchase_orders.*',
-          'vendors.*',
-          'inventory_items.unit_cost',
-          'inventory_items.unit_price',
-        ];
-    }
-  });
+  readonly fallbackRestrictedCols = computed<string[]>(() => [
+    ...getRestrictedColumnsForRole(this.role()),
+  ]);
+
+  private readonly destroyRef = inject(DestroyRef);
+  private copyTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor() {
+    this.destroyRef.onDestroy(() => {
+      if (this.copyTimer) {
+        clearTimeout(this.copyTimer);
+        this.copyTimer = null;
+      }
+    });
     effect(() => {
       if (this.selectedRow()) {
         this.activeTab.set('row');
@@ -114,14 +108,24 @@ export class InspectorDrawerComponent {
   copySql(): void {
     const sql = this.result()?.trace.validated_sql;
     if (!sql || !navigator.clipboard) return;
-    navigator.clipboard.writeText(sql).then(() => {
-      this.copied.set(true);
-      setTimeout(() => this.copied.set(false), 1500);
-    });
+    navigator.clipboard
+      .writeText(sql)
+      .then(() => {
+        if (this.copyTimer) {
+          clearTimeout(this.copyTimer);
+        }
+        this.copied.set(true);
+        this.copyTimer = setTimeout(() => {
+          this.copied.set(false);
+          this.copyTimer = null;
+        }, 1500);
+      })
+      .catch(() => {
+        this.copied.set(false);
+      });
   }
 
   cellText(row: Record<string, unknown>, col: string): string {
-    const val = row[col];
-    return val === null || val === undefined ? '—' : String(val);
+    return formatCellText(row, col);
   }
 }

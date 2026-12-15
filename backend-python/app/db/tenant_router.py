@@ -7,7 +7,6 @@ from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote_plus
 
 import sqlglot
 from sqlalchemy import Engine, create_engine, event, text
@@ -25,19 +24,21 @@ _TENANT_TABLE_PREFIXES: dict[TenantId, str] = {
 }
 
 
-def rewrite_sql_for_prefixed_tenant(sql: str, tenant_id: TenantId) -> str:
-    """Prefix physical ERP table names in a validated MySQL AST for single-DB isolation."""
-    prefix = _TENANT_TABLE_PREFIXES.get(tenant_id)
-    if prefix is None:
-        raise ValueError(f"Unknown tenant_id '{tenant_id}'")
+def _parse_and_check_tenant_ast(sql: str) -> exp.Expression:
+    """Ensure SQL routed to a tenant engine is a single statement touching only ERP tables."""
+    statements = sqlglot.parse(sql, read="mysql")
+    if len(statements) != 1 or statements[0] is None:
+        raise ValueError("Tenant router accepts exactly one SQL statement.")
+    tree = statements[0]
+    if not isinstance(tree, (exp.Select, exp.Insert, exp.Update, exp.Delete)):
+        raise ValueError(f"Unsupported statement type '{type(tree).__name__}' for tenant execution.")
 
-    tree = sqlglot.parse_one(sql, read="mysql")
-    is_write_stmt = isinstance(tree, (exp.Insert, exp.Update, exp.Delete))
     cte_names = {
         cte.alias_or_name.lower()
         for cte in tree.find_all(exp.CTE)
         if cte.alias_or_name
     }
+    real_tables_seen = 0
     for table in tree.find_all(exp.Table):
         raw_name = (table.name or "").lower()
         if raw_name in cte_names:
@@ -45,13 +46,52 @@ def rewrite_sql_for_prefixed_tenant(sql: str, tenant_id: TenantId) -> str:
         if table.db or table.catalog:
             db_ref = table.db or table.catalog
             raise ValueError(f"Cross-database table reference '{db_ref}.{raw_name}' is forbidden.")
-        for other_tid, other_prefix in _TENANT_TABLE_PREFIXES.items():
-            if other_tid != tenant_id and raw_name.startswith(other_prefix):
-                raise ValueError(f"Cross-tenant table reference '{raw_name}' is forbidden.")
-        if raw_name in _ERP_TABLES and not table.db:
-            if not is_write_stmt and not table.alias:
-                table.set("alias", exp.TableAlias(this=exp.to_identifier(raw_name)))
-            table.set("this", exp.to_identifier(f"{prefix}{raw_name}"))
+        if raw_name not in _ERP_TABLES:
+            raise ValueError(f"Non-tenant or forbidden table reference '{raw_name}' is forbidden.")
+        real_tables_seen += 1
+
+    if real_tables_seen == 0:
+        raise ValueError("Tenant SQL must reference at least one permitted ERP table.")
+    return tree
+
+
+def rewrite_sql_for_prefixed_tenant(sql: str, tenant_id: TenantId) -> str:
+    """Prefix physical ERP table names in a validated MySQL AST for single-DB isolation."""
+    prefix = _TENANT_TABLE_PREFIXES.get(tenant_id)
+    if prefix is None:
+        raise ValueError(f"Unknown tenant_id '{tenant_id}'")
+
+    tree = _parse_and_check_tenant_ast(sql)
+    cte_names = {
+        cte.alias_or_name.lower()
+        for cte in tree.find_all(exp.CTE)
+        if cte.alias_or_name
+    }
+
+    direct_write_target: exp.Table | None = None
+    if isinstance(tree, exp.Insert):
+        target = tree.this
+        direct_write_target = target.this if isinstance(target, exp.Schema) else target
+    elif isinstance(tree, (exp.Update, exp.Delete)):
+        direct_write_target = tree.this if isinstance(tree.this, exp.Table) else None
+
+    unaliased_write_targets: set[str] = set()
+    for table in tree.find_all(exp.Table):
+        raw_name = (table.name or "").lower()
+        if raw_name in cte_names:
+            continue
+        if table is direct_write_target:
+            if not table.alias:
+                unaliased_write_targets.add(raw_name)
+        elif not table.alias:
+            table.set("alias", exp.TableAlias(this=exp.to_identifier(raw_name)))
+        table.set("this", exp.to_identifier(f"{prefix}{raw_name}"))
+
+    if unaliased_write_targets:
+        for col in tree.find_all(exp.Column):
+            if col.table and col.table.lower() in unaliased_write_targets:
+                col.set("table", exp.to_identifier(f"{prefix}{col.table.lower()}"))
+
     return tree.sql(dialect="mysql")
 
 
@@ -84,27 +124,29 @@ class TenantDatabaseRouter:
                 self._init_single_db_mysql()
                 return
 
-            pw = quote_plus(self.settings.mysql_password or self.settings.mysql_root_password)
-            user = quote_plus(self.settings.mysql_user or "root")
-            host = self.settings.mysql_host
-            port = self.settings.mysql_port
             self.control_engine = create_engine(
-                f"mysql+pymysql://{user}:{pw}@{host}:{port}/{self.settings.mysql_control_db}?charset=utf8mb4",
+                self.settings.build_mysql_url(self.settings.mysql_control_db),
                 pool_pre_ping=True,
                 pool_recycle=280,
                 future=True,
             )
-            alpha_pw = quote_plus(self.settings.mysql_alpha_ro_password)
-            beta_pw = quote_plus(self.settings.mysql_beta_ro_password)
             self.tenant_engines = {
                 "tenant_alpha": create_engine(
-                    f"mysql+pymysql://{self.settings.mysql_alpha_ro_user}:{alpha_pw}@{host}:{port}/{self.settings.mysql_alpha_db}?charset=utf8mb4",
+                    self.settings.build_mysql_url(
+                        self.settings.mysql_alpha_db,
+                        self.settings.mysql_alpha_ro_user,
+                        self.settings.mysql_alpha_ro_password,
+                    ),
                     pool_pre_ping=True,
                     pool_recycle=280,
                     future=True,
                 ),
                 "tenant_beta": create_engine(
-                    f"mysql+pymysql://{self.settings.mysql_beta_ro_user}:{beta_pw}@{host}:{port}/{self.settings.mysql_beta_db}?charset=utf8mb4",
+                    self.settings.build_mysql_url(
+                        self.settings.mysql_beta_db,
+                        self.settings.mysql_beta_ro_user,
+                        self.settings.mysql_beta_ro_password,
+                    ),
                     pool_pre_ping=True,
                     pool_recycle=280,
                     future=True,
@@ -112,13 +154,21 @@ class TenantDatabaseRouter:
             }
             self.tenant_write_engines = {
                 "tenant_alpha": create_engine(
-                    f"mysql+pymysql://{user}:{pw}@{host}:{port}/{self.settings.mysql_alpha_db}?charset=utf8mb4",
+                    self.settings.build_mysql_url(
+                        self.settings.mysql_alpha_db,
+                        self.settings.mysql_alpha_rw_user or None,
+                        self.settings.mysql_alpha_rw_password or None,
+                    ),
                     pool_pre_ping=True,
                     pool_recycle=280,
                     future=True,
                 ),
                 "tenant_beta": create_engine(
-                    f"mysql+pymysql://{user}:{pw}@{host}:{port}/{self.settings.mysql_beta_db}?charset=utf8mb4",
+                    self.settings.build_mysql_url(
+                        self.settings.mysql_beta_db,
+                        self.settings.mysql_beta_rw_user or None,
+                        self.settings.mysql_beta_rw_password or None,
+                    ),
                     pool_pre_ping=True,
                     pool_recycle=280,
                     future=True,
@@ -132,12 +182,7 @@ class TenantDatabaseRouter:
         alpha_path = (data_dir / "shivaizer_tenant_alpha.db").resolve()
         beta_path = (data_dir / "shivaizer_tenant_beta.db").resolve()
 
-        self.control_engine = create_engine(
-            f"sqlite:///{control_path.as_posix()}",
-            connect_args={"check_same_thread": False},
-            future=True,
-        )
-        # Ensure DB files exist before opening read-only SQLite URI connections.
+        self.control_engine = self._create_rw_sqlite_engine(control_path)
         if self.settings.sqlite_auto_seed:
             from app.db.sqlite_bootstrap import ensure_sqlite_databases
 
@@ -148,16 +193,8 @@ class TenantDatabaseRouter:
             "tenant_beta": self._create_ro_sqlite_engine(beta_path),
         }
         self.tenant_write_engines = {
-            "tenant_alpha": create_engine(
-                f"sqlite:///{alpha_path.as_posix()}",
-                connect_args={"check_same_thread": False},
-                future=True,
-            ),
-            "tenant_beta": create_engine(
-                f"sqlite:///{beta_path.as_posix()}",
-                connect_args={"check_same_thread": False},
-                future=True,
-            ),
+            "tenant_alpha": self._create_rw_sqlite_engine(alpha_path),
+            "tenant_beta": self._create_rw_sqlite_engine(beta_path),
         }
 
     def _init_single_db_mysql(self) -> None:
@@ -174,9 +211,10 @@ class TenantDatabaseRouter:
 
             ensure_mysql_single_database(self.control_engine)
 
+        ro_engine = self._create_ro_mysql_engine(single_url)
         self.tenant_engines = {
-            "tenant_alpha": self._create_ro_mysql_engine(single_url),
-            "tenant_beta": self._create_ro_mysql_engine(single_url),
+            "tenant_alpha": ro_engine,
+            "tenant_beta": ro_engine,
         }
         self.tenant_write_engines = {
             "tenant_alpha": self.control_engine,
@@ -203,13 +241,43 @@ class TenantDatabaseRouter:
         return engine
 
     @staticmethod
+    def _create_rw_sqlite_engine(db_path: Path) -> Engine:
+        engine = create_engine(
+            f"sqlite:///{db_path.as_posix()}",
+            connect_args={"check_same_thread": False},
+            future=True,
+        )
+
+        @event.listens_for(engine, "connect")
+        def _configure_sqlite_rw(dbapi_connection: Any, _connection_record: Any) -> None:
+            cursor = dbapi_connection.cursor()
+            try:
+                cursor.execute("PRAGMA foreign_keys = ON")
+                cursor.execute("PRAGMA journal_mode = WAL")
+                cursor.execute("PRAGMA busy_timeout = 5000")
+            finally:
+                cursor.close()
+
+        return engine
+
+    @staticmethod
     def _create_ro_sqlite_engine(db_path: Path) -> Engine:
-        uri = f"file:{db_path.as_posix()}?mode=ro"
-        return create_engine(
+        uri = f"{db_path.as_uri()}?mode=ro"
+        engine = create_engine(
             "sqlite://",
             creator=lambda u=uri: sqlite3.connect(u, uri=True, check_same_thread=False),
             future=True,
         )
+
+        @event.listens_for(engine, "connect")
+        def _configure_sqlite_ro(dbapi_connection: Any, _connection_record: Any) -> None:
+            cursor = dbapi_connection.cursor()
+            try:
+                cursor.execute("PRAGMA busy_timeout = 5000")
+            finally:
+                cursor.close()
+
+        return engine
 
     def get_tenant_engine(self, tenant_id: TenantId) -> Engine:
         """Resolve the isolated read-only engine for an authenticated tenant."""
@@ -225,11 +293,11 @@ class TenantDatabaseRouter:
     ) -> tuple[list[str], list[dict[str, Any]]]:
         """Execute a validated read-only SELECT against the tenant's isolated engine."""
         engine = self.get_tenant_engine(tenant_id)
-        exec_sql = (
-            rewrite_sql_for_prefixed_tenant(sql, tenant_id)
-            if self._single_db_mysql
-            else sql
-        )
+        if self._single_db_mysql:
+            exec_sql = rewrite_sql_for_prefixed_tenant(sql, tenant_id)
+        else:
+            _parse_and_check_tenant_ast(sql)
+            exec_sql = sql
         with engine.connect() as conn:
             result = conn.execute(text(exec_sql), params or {})
             columns = list(result.keys())
@@ -246,18 +314,22 @@ class TenantDatabaseRouter:
         if tenant_id not in self.tenant_write_engines:
             raise ValueError(f"Unknown tenant_id '{tenant_id}'")
         engine = self.tenant_write_engines[tenant_id]
-        exec_sql = (
-            rewrite_sql_for_prefixed_tenant(sql, tenant_id)
-            if self._single_db_mysql
-            else sql
-        )
+        if self._single_db_mysql:
+            exec_sql = rewrite_sql_for_prefixed_tenant(sql, tenant_id)
+        else:
+            _parse_and_check_tenant_ast(sql)
+            exec_sql = sql
         with engine.begin() as conn:
             result = conn.execute(text(exec_sql), params or {})
             return int(result.rowcount or 0)
 
     def close(self) -> None:
-        self.control_engine.dispose()
-        for engine in self.tenant_engines.values():
-            engine.dispose()
-        for engine in self.tenant_write_engines.values():
-            engine.dispose()
+        seen_ids: set[int] = set()
+        for engine in (
+            self.control_engine,
+            *self.tenant_engines.values(),
+            *self.tenant_write_engines.values(),
+        ):
+            if id(engine) not in seen_ids:
+                seen_ids.add(id(engine))
+                engine.dispose()

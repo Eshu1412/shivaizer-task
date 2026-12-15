@@ -189,13 +189,16 @@ class RbacAuthorizationError(PermissionError):
 _DOMAIN_INTENT_RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
     (
         "sales_orders",
-        re.compile(r"\b(sales(?:\s+orders?|\s+summary)?|customer\s+(?:orders?|revenue)|revenue)\b", re.I),
+        re.compile(
+            r"\b(sales(?:[\s_]+orders?|\s+summary)?|customer\s+(?:orders?|revenue)|revenue)\b",
+            re.I,
+        ),
         "sales_orders",
     ),
     (
         "purchase_orders",
         re.compile(
-            r"\b(purchase\s+orders?|pos?|procurement(?:\s+orders?|\s+spend)?|purchasing|vendor\s+spend)\b",
+            r"\b(purchase[\s_]+orders?|pos?|procurement(?:\s+orders?|\s+spend)?|purchasing|vendor\s+spend)\b",
             re.I,
         ),
         "purchase_orders",

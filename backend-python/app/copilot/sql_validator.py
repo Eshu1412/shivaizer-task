@@ -67,14 +67,40 @@ FORBIDDEN_FUNCTIONS: frozenset[str] = frozenset(
     }
 )
 
-_COMMENT_PATTERN = re.compile(r"(--|/\*|\*/|#)")
-_DANGEROUS_CALL_PATTERN = re.compile(
-    r"\b(SLEEP|BENCHMARK|LOAD_FILE|DATABASE|SCHEMA|VERSION|USER|CURRENT_USER|SYSTEM_USER|SESSION_USER|SQLITE_VERSION|RANDOMBLOB)\s*\(",
-    re.I,
-)
 _OUTFILE_PATTERN = re.compile(r"\bINTO\s+(?:OUTFILE|DUMPFILE)\b", re.I)
 _PREFIXED_TENANT_TABLE_RE = re.compile(
     r"^(?:alpha|beta)_(?:vendors|sales_orders|purchase_orders|inventory_items)$"
+)
+_WILDCARD_ONLY_RE = re.compile(r"^[%_\.\*\+\s]+$")
+
+_FORBIDDEN_NODE_TYPES: tuple[type[exp.Expression], ...] = (
+    exp.Insert,
+    exp.Update,
+    exp.Delete,
+    exp.Drop,
+    exp.Alter,
+    exp.Create,
+    exp.Command,
+    exp.Union,
+    exp.Intersect,
+    exp.Except,
+    exp.Set,
+    exp.Into,
+    exp.Lock,
+    exp.Use,
+    exp.Show,
+    exp.Transaction,
+    exp.Commit,
+    exp.Rollback,
+    exp.CurrentUser,
+    exp.CurrentSchema,
+    exp.SessionUser,
+    exp.CurrentVersion,
+    exp.Lateral,
+    exp.SessionParameter,
+    exp.Parameter,
+    exp.PropertyEQ,
+    exp.OnConflict,
 )
 
 # Scope source entry: (kind: "table" | "cte" | "subquery", name, allowed_columns_or_None)
@@ -115,34 +141,30 @@ def _strip_single_trailing_semicolon(raw_sql: str) -> str:
     return stripped
 
 
-def _check_dangerous_nodes(tree: exp.Expression) -> None:
-    forbidden_node_types = (
-        exp.Insert,
-        exp.Update,
-        exp.Delete,
-        exp.Drop,
-        exp.Alter,
-        exp.Create,
-        exp.Command,
-        exp.Union,
-        exp.Intersect,
-        exp.Except,
-        exp.Set,
-        exp.Into,
-        exp.Lock,
-        exp.Use,
-        exp.Show,
-        exp.Transaction,
-        exp.Commit,
-        exp.Rollback,
-        exp.CurrentUser,
-        exp.CurrentSchema,
-        exp.SessionUser,
-        exp.CurrentVersion,
-        exp.Lateral,
-    )
+def _assert_unqualified_table_node(table_node: exp.Table) -> str:
+    """Validate table node has no db/catalog qualifier, tenant prefix, or forbidden name."""
+    if table_node.db or table_node.catalog:
+        qualifier = ".".join(p for p in (table_node.catalog, table_node.db, table_node.name) if p)
+        raise SqlValidationError(f"Database/schema-qualified table '{qualifier}' is forbidden.")
+    tbl_name = (table_node.name or "").lower()
+    if not tbl_name:
+        raise SqlValidationError("Empty table reference is invalid.")
+    if _PREFIXED_TENANT_TABLE_RE.match(tbl_name):
+        raise SqlValidationError(
+            f"Cross-tenant or direct tenant-prefixed table '{tbl_name}' is forbidden."
+        )
+    if tbl_name in FORBIDDEN_TABLES:
+        raise SqlValidationError(f"Access to restricted/system table '{tbl_name}' is forbidden.")
+    return tbl_name
+
+
+def _check_dangerous_nodes(tree: exp.Expression, allow_root_write: bool = False) -> None:
     for node in tree.walk():
-        if isinstance(node, forbidden_node_types):
+        if allow_root_write and node is tree and isinstance(node, (exp.Insert, exp.Update, exp.Delete)):
+            continue
+        if allow_root_write and isinstance(node, exp.Join) and node.find_ancestor(exp.Select) is None:
+            raise SqlValidationError("Multi-table JOINs are forbidden in write statements.")
+        if isinstance(node, _FORBIDDEN_NODE_TYPES):
             raise SqlValidationError(
                 f"Disallowed SQL construct '{type(node).__name__}' detected."
             )
@@ -251,15 +273,7 @@ def _validate_source_node(
     if not isinstance(src, exp.Table):
         raise SqlValidationError(f"Unsupported FROM/JOIN source '{type(src).__name__}'.")
 
-    if src.db or src.catalog:
-        qualifier = ".".join(p for p in (src.catalog, src.db, src.name) if p)
-        raise SqlValidationError(f"Database/schema-qualified table '{qualifier}' is forbidden.")
-
-    tbl_name = src.name.lower()
-    if not tbl_name:
-        raise SqlValidationError("Empty table reference is invalid.")
-    if tbl_name in FORBIDDEN_TABLES:
-        raise SqlValidationError(f"Access to restricted/system table '{tbl_name}' is forbidden.")
+    tbl_name = _assert_unqualified_table_node(src)
 
     alias_name = (src.alias or alias_override or src.name).lower()
     if alias_name in local_sources:
@@ -503,7 +517,11 @@ def _validate_select_scope(
         )
 
     for join_node in select_node.args.get("joins") or []:
-        if isinstance(join_node, exp.Join) and join_node.this is not None:
+        if not isinstance(join_node, exp.Join):
+            continue
+        if (join_node.method or "").upper() == "NATURAL":
+            raise SqlValidationError("NATURAL JOIN is forbidden.")
+        if join_node.this is not None:
             _validate_source_node(
                 join_node.this,
                 None,
@@ -512,6 +530,22 @@ def _validate_select_scope(
                 local_sources,
                 real_tables_seen,
             )
+        for using_ident in join_node.args.get("using") or []:
+            using_col = getattr(using_ident, "name", "").lower()
+            if not using_col:
+                raise SqlValidationError("Invalid JOIN USING column identifier.")
+            matched_any = False
+            for kind, src_name, allowed_cols in local_sources.values():
+                if kind == "table" and using_col in TABLE_SCHEMAS.get(src_name, {}):
+                    matched_any = True
+                    if allowed_cols is None or using_col not in allowed_cols:
+                        raise RbacAuthorizationError(
+                            f"Column '{src_name}.{using_col}' is restricted for role '{policy.role}'."
+                        )
+                elif kind != "table" and (allowed_cols is None or using_col in allowed_cols):
+                    matched_any = True
+            if not matched_any:
+                raise SqlValidationError(f"Unknown JOIN USING column '{using_col}'.")
 
     effective_sources = {**enclosing_aliases, **local_sources}
     _validate_select_stars(select_node, local_sources, effective_sources, policy)
@@ -549,23 +583,20 @@ def _precheck_and_parse_single_statement(raw_sql: str) -> exp.Expression:
     if not raw_sql or not raw_sql.strip():
         raise SqlValidationError("SQL query is empty.")
 
-    if _COMMENT_PATTERN.search(raw_sql):
-        raise SqlValidationError("SQL comments (--, /* */, #) are forbidden.")
-
     if _OUTFILE_PATTERN.search(raw_sql):
         raise SqlValidationError("INTO OUTFILE / DUMPFILE is forbidden.")
 
-    if _DANGEROUS_CALL_PATTERN.search(raw_sql):
-        raise SqlValidationError("Forbidden side-channel or metadata SQL function detected.")
-
     cleaned_sql = _strip_single_trailing_semicolon(raw_sql)
-    if ";" in cleaned_sql:
-        try:
-            tokens = sqlglot.tokenize(cleaned_sql, read="mysql")
-            if any(tok.token_type.name == "SEMICOLON" for tok in tokens):
-                raise SqlValidationError("Multiple SQL statements are forbidden.")
-        except sqlglot.errors.TokenError as exc:
-            raise SqlValidationError(f"Invalid SQL syntax: {exc}") from exc
+    try:
+        tokens = sqlglot.tokenize(cleaned_sql, read="mysql")
+    except sqlglot.errors.TokenError as exc:
+        raise SqlValidationError(f"Invalid SQL syntax: {exc}") from exc
+
+    for tok in tokens:
+        if tok.comments or tok.token_type.name == "HINT":
+            raise SqlValidationError("SQL comments (--, /* */, #) are forbidden.")
+        if tok.token_type.name == "SEMICOLON":
+            raise SqlValidationError("Multiple SQL statements are forbidden.")
 
     try:
         statements = sqlglot.parse(cleaned_sql, read="mysql")
@@ -603,30 +634,65 @@ def validate_and_compile_sql(raw_sql: str, role: RoleType) -> ValidatedSqlPlan:
 
     _enforce_limit(tree)
 
-    mysql_sql = tree.sql(dialect="mysql")
-    sqlite_sql = sqlglot.transpile(mysql_sql, read="mysql", write="sqlite")[0]
-
     return ValidatedSqlPlan(
-        mysql_sql=mysql_sql,
-        sqlite_sql=sqlite_sql,
+        mysql_sql=tree.sql(dialect="mysql"),
+        sqlite_sql=tree.sql(dialect="sqlite"),
         referenced_tables=tuple(t for t in real_tables_seen if t in TABLE_SCHEMAS),
     )
+
+
+def _has_outer_column(expr: exp.Expression) -> bool:
+    """Return True if `expr` references a Column outside nested subqueries."""
+    stack: list[exp.Expression] = [expr]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (exp.Select, exp.Subquery, exp.Exists)):
+            continue
+        if isinstance(node, exp.Column):
+            return True
+        stack.extend(node.iter_expressions())
+    return False
 
 
 def _has_tautology_or_constant_predicate(expr: exp.Expression) -> bool:
     """Return True if an expression contains always-true/constant/self-equal predicates."""
     if isinstance(expr, exp.Paren):
         return _has_tautology_or_constant_predicate(expr.this)
-    if isinstance(expr, (exp.Boolean, exp.Literal)):
+    if isinstance(expr, (exp.Boolean, exp.Literal, exp.Null)):
+        return True
+    if isinstance(expr, (exp.Is, exp.Case, exp.If, exp.Exists, exp.Subquery)):
         return True
     if isinstance(expr, exp.Not):
-        return not any(expr.find_all(exp.Column)) or _has_tautology_or_constant_predicate(expr.this)
-    if isinstance(expr, (exp.EQ, exp.NEQ, exp.GT, exp.GTE, exp.LT, exp.LTE)):
+        return not _has_outer_column(expr.this) or _has_tautology_or_constant_predicate(expr.this)
+    if isinstance(expr, (exp.EQ, exp.NullSafeEQ, exp.NEQ, exp.GT, exp.GTE, exp.LT, exp.LTE)):
         left, right = expr.this, expr.expression
         if left == right:
             return True
-        return not any(left.find_all(exp.Column)) and not any(right.find_all(exp.Column))
-    if isinstance(expr, (exp.Or, exp.And)):
+        return not _has_outer_column(left) and not _has_outer_column(right)
+    if isinstance(expr, (exp.Like, exp.ILike, exp.RegexpLike)):
+        if not _has_outer_column(expr.this):
+            return True
+        is_lit, pattern_val = _extract_literal_value(expr.expression)
+        if is_lit and (pattern_val is None or _WILDCARD_ONLY_RE.fullmatch(str(pattern_val))):
+            return True
+        return expr.this == expr.expression
+    if isinstance(expr, exp.Between):
+        if not _has_outer_column(expr.this):
+            return True
+        low = expr.args.get("low")
+        high = expr.args.get("high")
+        if (low is not None and _has_outer_column(low)) or (high is not None and _has_outer_column(high)):
+            return True
+        low_lit, low_v = _extract_literal_value(low)
+        high_lit, high_v = _extract_literal_value(high)
+        return low_lit and high_lit and str(low_v) == str(high_v)
+    if isinstance(expr, exp.In):
+        if expr.args.get("query") is not None or not _has_outer_column(expr.this):
+            return True
+        if not expr.expressions:
+            return True
+        return any(_has_outer_column(item) for item in expr.expressions)
+    if isinstance(expr, (exp.Or, exp.And, exp.Xor)):
         return _has_tautology_or_constant_predicate(expr.this) or _has_tautology_or_constant_predicate(
             expr.expression
         )
@@ -637,11 +703,11 @@ def _validate_non_tautological_where(where_node: exp.Where | None) -> None:
     """Reject empty, constant, or tautological WHERE clauses on write statements."""
     if where_node is None or where_node.this is None:
         raise SqlValidationError("Write statement must include a valid WHERE condition.")
-    if not any(where_node.find_all(exp.Column)):
+    if not _has_outer_column(where_node.this):
         raise SqlValidationError("WHERE condition must filter by at least one permitted column.")
     if _has_tautology_or_constant_predicate(where_node.this):
         raise SqlValidationError(
-            "Tautological or constant WHERE predicates (such as 1=1 or OR TRUE) are forbidden."
+            "Tautological or constant WHERE predicates (such as 1=1 or IS NOT NULL) are forbidden."
         )
 
 
@@ -663,55 +729,12 @@ def validate_and_compile_write_sql(raw_sql: str, role: RoleType) -> ValidatedWri
     if tree.args.get("with") or tree.args.get("with_"):
         raise SqlValidationError("CTEs (WITH clauses) are forbidden in write statements.")
 
-    # Check for forbidden functions, joins, or nested dangerous nodes (excluding the root write node).
-    for node in tree.walk():
-        if isinstance(node, exp.Join) and node.find_ancestor(exp.Select) is None:
-            raise SqlValidationError("Multi-table JOINs are forbidden in write statements.")
-        if node is not tree and isinstance(
-            node,
-            (
-                exp.Insert,
-                exp.Update,
-                exp.Delete,
-                exp.Drop,
-                exp.Alter,
-                exp.Create,
-                exp.Command,
-                exp.Union,
-                exp.Intersect,
-                exp.Except,
-                exp.Set,
-                exp.Into,
-                exp.Lock,
-                exp.Use,
-                exp.Show,
-                exp.Transaction,
-                exp.Commit,
-                exp.Rollback,
-                exp.CurrentUser,
-                exp.CurrentSchema,
-                exp.SessionUser,
-                exp.CurrentVersion,
-                exp.Lateral,
-            ),
-        ):
-            raise SqlValidationError(
-                f"Disallowed SQL construct '{type(node).__name__}' detected."
-            )
-        if isinstance(node, exp.Func):
-            candidates = {
-                (node.sql_name() or "").upper(),
-                (node.name or "").upper(),
-                node.this.upper() if isinstance(node.this, str) else "",
-            }
-            for func_name in candidates:
-                if func_name and func_name in FORBIDDEN_FUNCTIONS:
-                    raise SqlValidationError(
-                        f"Forbidden SQL function '{func_name}' is not permitted."
-                    )
+    _check_dangerous_nodes(tree, allow_root_write=True)
 
     target_columns: set[str] = set()
     if isinstance(tree, exp.Insert):
+        if tree.args.get("conflict") is not None:
+            raise SqlValidationError("INSERT ... ON DUPLICATE KEY UPDATE is forbidden.")
         if not isinstance(tree.expression, exp.Values):
             raise SqlValidationError("INSERT statements must specify explicit VALUES (...).")
         target = tree.this
@@ -735,8 +758,6 @@ def validate_and_compile_write_sql(raw_sql: str, role: RoleType) -> ValidatedWri
         for expr in tree.expressions:
             if isinstance(expr, exp.EQ) and isinstance(expr.this, exp.Column):
                 target_columns.add(expr.this.name.lower())
-        if tree.args.get("where") is None:
-            raise SqlValidationError("UPDATE statements must include a WHERE clause.")
         _validate_non_tautological_where(tree.args.get("where"))
     else:  # exp.Delete
         if tree.args.get("tables") or tree.args.get("using"):
@@ -744,20 +765,10 @@ def validate_and_compile_write_sql(raw_sql: str, role: RoleType) -> ValidatedWri
         if not isinstance(tree.this, exp.Table):
             raise SqlValidationError("DELETE statement must target a valid table.")
         table_node = tree.this
-        if tree.args.get("where") is None:
-            raise SqlValidationError("DELETE statements must include a WHERE clause.")
         _validate_non_tautological_where(tree.args.get("where"))
 
-    if table_node.db or table_node.catalog:
-        qualifier = ".".join(p for p in (table_node.catalog, table_node.db, table_node.name) if p)
-        raise SqlValidationError(f"Database/schema-qualified table '{qualifier}' is forbidden.")
-
-    table_name = (table_node.name or "").lower()
-    if _PREFIXED_TENANT_TABLE_RE.match(table_name):
-        raise SqlValidationError(
-            f"Cross-tenant or direct tenant-prefixed table '{table_name}' is forbidden."
-        )
-    if not table_name or table_name in FORBIDDEN_TABLES or table_name not in TABLE_SCHEMAS:
+    table_name = _assert_unqualified_table_node(table_node)
+    if table_name not in TABLE_SCHEMAS:
         raise SqlValidationError(f"Target table '{table_name}' is not permitted.")
 
     RbacPolicyEngine.validate_write_access(
@@ -770,21 +781,13 @@ def validate_and_compile_write_sql(raw_sql: str, role: RoleType) -> ValidatedWri
     policy = RbacPolicyEngine.get_policy(role)
     allowed_target_cols = set(policy.allowed_columns.get(table_name, ()))
     if isinstance(tree, exp.Insert) and not target_columns:
-        if allowed_target_cols != set(TABLE_SCHEMAS[table_name].keys()):
-            raise SqlValidationError(
-                f"Role '{role}' must specify explicit permitted columns for '{table_name}'."
-            )
+        raise SqlValidationError("INSERT statements must specify an explicit column list.")
 
     for ref_table in tree.find_all(exp.Table):
-        if ref_table.db or ref_table.catalog:
-            qualifier = ".".join(p for p in (ref_table.catalog, ref_table.db, ref_table.name) if p)
-            raise SqlValidationError(f"Database/schema-qualified table '{qualifier}' is forbidden.")
-        ref_name = (ref_table.name or "").lower()
-        if _PREFIXED_TENANT_TABLE_RE.match(ref_name):
-            raise SqlValidationError(
-                f"Cross-tenant or direct tenant-prefixed table '{ref_name}' is forbidden."
-            )
-        if ref_name in FORBIDDEN_TABLES or ref_name not in policy.allowed_tables:
+        if ref_table is table_node:
+            continue
+        ref_name = _assert_unqualified_table_node(ref_table)
+        if ref_name not in policy.allowed_tables:
             raise SqlValidationError(
                 f"Role '{role}' is not authorized to reference table '{ref_name}'."
             )
@@ -821,19 +824,18 @@ def validate_and_compile_write_sql(raw_sql: str, role: RoleType) -> ValidatedWri
 
     _validate_write_literal_values(tree, table_name)
 
-    mysql_sql = tree.sql(dialect="mysql")
-    sqlite_sql = sqlglot.transpile(mysql_sql, read="mysql", write="sqlite")[0]
-
     return ValidatedWriteSqlPlan(
-        mysql_sql=mysql_sql,
-        sqlite_sql=sqlite_sql,
+        mysql_sql=tree.sql(dialect="mysql"),
+        sqlite_sql=tree.sql(dialect="sqlite"),
         operation=operation,
         target_table=table_name,
     )
 
 
-def _extract_literal_value(node: exp.Expression) -> tuple[bool, object]:
+def _extract_literal_value(node: exp.Expression | None) -> tuple[bool, object]:
     """Return (is_literal, python_value) for simple SQL literal or signed numeric AST nodes."""
+    while isinstance(node, exp.Paren):
+        node = node.this
     if isinstance(node, exp.Literal):
         return True, node.this
     if isinstance(node, exp.Neg) and isinstance(node.this, exp.Literal) and node.this.is_number:

@@ -7,6 +7,7 @@ from sqlalchemy import text
 from app.auth.dependencies import detect_and_log_ignored_tenant, get_current_user
 from app.auth.security import create_access_token, verify_password
 from app.config import Settings, get_settings
+from app.db.seed_data import DEMO_PASSWORD_HASH
 from app.db.tenant_router import TenantDatabaseRouter
 from app.models import LoginRequest, TokenResponse, UserPrincipal
 
@@ -20,6 +21,13 @@ def login(
     settings: Settings = Depends(get_settings),
 ) -> TokenResponse:
     """Authenticate against shivaizer_control.users and issue a tenant-scoped JWT."""
+    cleaned_username = payload.username.strip()
+    if not cleaned_username:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid username or password.",
+        )
+
     db_router: TenantDatabaseRouter = request.app.state.db_router
     stmt = text(
         """
@@ -31,13 +39,12 @@ def login(
         """
     )
     with db_router.control_engine.connect() as conn:
-        row = conn.execute(stmt, {"username": payload.username.strip()}).mappings().first()
+        row = conn.execute(stmt, {"username": cleaned_username}).mappings().first()
 
-    if (
-        row is None
-        or not bool(row["is_active"])
-        or not verify_password(payload.password, row["password_hash"])
-    ):
+    # Always run bcrypt verify even when user is missing/inactive to prevent timing enumeration.
+    stored_hash = str(row["password_hash"]) if row is not None else DEMO_PASSWORD_HASH
+    password_ok = verify_password(payload.password, stored_hash)
+    if row is None or not bool(row["is_active"]) or not password_ok:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid username or password.",

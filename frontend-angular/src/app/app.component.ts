@@ -1,6 +1,7 @@
-import { CommonModule } from '@angular/common';
 import { HttpErrorResponse } from '@angular/common/http';
-import { Component, OnInit, inject, signal } from '@angular/core';
+import { Component, DestroyRef, OnInit, inject, signal } from '@angular/core';
+import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
+import { Subject, takeUntil } from 'rxjs';
 import { DenialCalloutComponent } from './components/denial-callout/denial-callout.component';
 import { InspectorDrawerComponent } from './components/inspector-drawer/inspector-drawer.component';
 import { LoginViewComponent } from './components/login-view/login-view.component';
@@ -19,6 +20,8 @@ import {
   SamplePrompt,
   TenantId,
   UserPrincipal,
+  WritePrefillRequest,
+  isSecurityTestSample,
 } from './models';
 
 const TOKEN_STORAGE_KEY = 'shivaizer2_access_token';
@@ -28,7 +31,6 @@ const THEME_STORAGE_KEY = 'shivaizer2_theme';
   selector: 'app-root',
   standalone: true,
   imports: [
-    CommonModule,
     LoginViewComponent,
     WorkspaceSidebarComponent,
     TopCommandBarComponent,
@@ -44,6 +46,9 @@ const THEME_STORAGE_KEY = 'shivaizer2_theme';
 })
 export class AppComponent implements OnInit {
   private readonly api = inject(CopilotService);
+  private readonly destroyRef = inject(DestroyRef);
+  private readonly sessionReset$ = new Subject<void>();
+  private readonly queryCancel$ = new Subject<void>();
 
   readonly demoAccounts: DemoAccount[] = [
     { username: 'alpha_admin', tenantLabel: 'Acme (Alpha)', role: 'ADMIN' },
@@ -81,41 +86,53 @@ export class AppComponent implements OnInit {
   readonly selectedRowIndex = signal<number | null>(null);
   readonly selectedRow = signal<Record<string, unknown> | null>(null);
   readonly auditLogs = signal<AuditLogRow[]>([]);
-  readonly writePrefill = signal<{
-    table: string;
-    operation: 'INSERT' | 'UPDATE' | 'DELETE';
-    values: Record<string, string>;
-    matches?: Record<string, unknown>[];
-    where_clause?: string;
-    update_column?: string;
-    update_value?: string;
-    seq: number;
-  } | null>(null);
+  readonly writePrefill = signal<WritePrefillRequest | null>(null);
 
   private skeletonTimer: ReturnType<typeof setTimeout> | null = null;
+
+  constructor() {
+    this.destroyRef.onDestroy(() => {
+      this.stopLoadingTimer();
+      this.queryCancel$.next();
+      this.queryCancel$.complete();
+      this.sessionReset$.next();
+      this.sessionReset$.complete();
+    });
+  }
 
   ngOnInit(): void {
     const savedTheme = localStorage.getItem(THEME_STORAGE_KEY);
     this.applyTheme(savedTheme !== 'light');
 
-    this.api.health().subscribe({
-      next: (status) => this.health.set(status),
-      error: () => this.health.set(null),
-    });
-
-    const saved = localStorage.getItem(TOKEN_STORAGE_KEY);
-    if (saved) {
-      this.api.me(saved).subscribe({
-        next: (user) => {
-          this.token.set(saved);
-          this.currentUser.set(user);
-          this.loadSamples();
-          if (user.role === 'ADMIN') {
-            this.loadAuditLogs();
-          }
-        },
-        error: () => localStorage.removeItem(TOKEN_STORAGE_KEY),
+    this.api
+      .health()
+      .pipe(takeUntilDestroyed(this.destroyRef))
+      .subscribe({
+        next: (status) => this.health.set(status),
+        error: () => this.health.set(null),
       });
+
+    localStorage.removeItem(TOKEN_STORAGE_KEY);
+    const saved = sessionStorage.getItem(TOKEN_STORAGE_KEY);
+    if (saved) {
+      this.api
+        .me(saved)
+        .pipe(takeUntil(this.sessionReset$), takeUntilDestroyed(this.destroyRef))
+        .subscribe({
+          next: (user) => {
+            this.token.set(saved);
+            this.currentUser.set(user);
+            this.loadSamples();
+            if (user.role === 'ADMIN') {
+              this.loadAuditLogs();
+            }
+          },
+          error: (err: HttpErrorResponse) => {
+            if (err.status === 401 || err.status === 403) {
+              sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+            }
+          },
+        });
     }
   }
 
@@ -128,7 +145,7 @@ export class AppComponent implements OnInit {
     const hasWriteVerb = /\b(add|insert|create|new|generate|populate|seed|invent|fabricate|update|set|change|modify|edit|delete|remove)\b/i.test(
       prompt
     );
-    const mentionsErpTarget = /\b(vendors?|suppliers?|sales(?:\s+orders?)?|customers?|purchase(?:\s+orders?)?|pos?|inventory(?:\s+items?)?|items?|stock|skus?|sku-[a-z0-9-]+|so-[a-z0-9-]+|po-[a-z0-9-]+|v-[a-z0-9-]+|unit\s*(?:cost|price)|reorder\s*level|payment\s*(?:terms|method)|warehouse|order\s*(?:number|date|status)|po\s*number|vendor\s*(?:code|name)|records?|data|details?)\b/i.test(
+    const mentionsErpTarget = /\b(vendors?|suppliers?|sales(?:[\s_]+orders?)?|customers?|purchase(?:[\s_]+orders?)?|pos?|inventory(?:[\s_]+items?)?|items?|stock|skus?|sku-[a-z0-9-]+|so-[a-z0-9-]+|po-[a-z0-9-]+|v-[a-z0-9-]+|unit[\s_]*(?:cost|price)|reorder[\s_]*level|payment[\s_]*(?:terms|method)|warehouse|order[\s_]*(?:number|date|status)|po[\s_]*number|vendor[\s_]*(?:code|name)|records?|data|details?)\b/i.test(
       prompt
     );
     if (!hasWriteVerb || !mentionsErpTarget) return false;
@@ -136,35 +153,36 @@ export class AppComponent implements OnInit {
     const tok = this.token();
     if (!tok) return false;
 
+    this.queryCancel$.next();
+    this.stopLoadingTimer();
     this.queryLoading.set(true);
     this.queryError.set(null);
-    this.api.parseWrite(tok, prompt).subscribe({
-      next: (res) => {
-        this.queryLoading.set(false);
-        this.writePrefill.set({
-          table: res.table,
-          operation: res.operation,
-          values: res.values,
-          matches: res.matches ?? [],
-          where_clause: res.where_clause ?? '',
-          update_column: res.update_column ?? '',
-          update_value: res.update_value ?? '',
-          seq: Date.now(),
-        });
-      },
-      error: (err: HttpErrorResponse) => {
-        this.queryLoading.set(false);
-        this.result.set(null);
-        const detail =
-          typeof err.error?.detail === 'string'
-            ? err.error.detail
-            : err.message || `Role '${role}' is not authorized for this write operation.`;
-        this.queryError.set({ status: err.status || 403, message: detail });
-        if (this.currentUser()?.role === 'ADMIN') {
-          this.loadAuditLogs();
-        }
-      },
-    });
+    this.api
+      .parseWrite(tok, prompt)
+      .pipe(
+        takeUntil(this.queryCancel$),
+        takeUntil(this.sessionReset$),
+        takeUntilDestroyed(this.destroyRef)
+      )
+      .subscribe({
+        next: (res) => {
+          this.stopLoadingTimer();
+          this.writePrefill.set({
+            table: res.table,
+            operation: res.operation,
+            values: res.values,
+            matches: res.matches ?? [],
+            where_clause: res.where_clause ?? '',
+            update_column: res.update_column ?? '',
+            update_value: res.update_value ?? '',
+          });
+        },
+        error: (err: HttpErrorResponse) =>
+          this.handleQueryFailure(
+            err,
+            `Role '${role}' is not authorized for this write operation.`
+          ),
+      });
     return true;
   }
 
@@ -173,48 +191,39 @@ export class AppComponent implements OnInit {
     const user = this.currentUser();
     if (!token || !user) return;
 
+    this.queryCancel$.next();
+    this.stopLoadingTimer();
     this.queryLoading.set(true);
     this.queryError.set(null);
 
-    const spoofTenant: TenantId | null = this.simulateSpoof()
-      ? user.tenant_id === 'tenant_alpha'
-        ? 'tenant_beta'
-        : 'tenant_alpha'
-      : null;
-
-    this.api.writeSql(token, sql, spoofTenant).subscribe({
-      next: (res) => {
-        this.queryLoading.set(false);
-        this.result.set({
-          summary: `${res.operation} on ${res.target_table} succeeded (${res.affected_rows} row(s) affected).`,
-          columns: ['operation', 'target_table', 'affected_rows', 'validated_sql'],
-          rows: [
-            {
-              operation: res.operation,
-              target_table: res.target_table,
-              affected_rows: res.affected_rows,
-              validated_sql: res.validated_sql,
-            },
-          ],
-          trace: res.trace,
-        });
-        if (user.role === 'ADMIN') {
-          this.loadAuditLogs();
-        }
-      },
-      error: (err: HttpErrorResponse) => {
-        this.queryLoading.set(false);
-        this.result.set(null);
-        const detail =
-          typeof err.error?.detail === 'string'
-            ? err.error.detail
-            : err.message || 'Write SQL request failed.';
-        this.queryError.set({ status: err.status || 403, message: detail });
-        if (user.role === 'ADMIN') {
-          this.loadAuditLogs();
-        }
-      },
-    });
+    this.api
+      .writeSql(token, sql, this.resolveSpoofTenant(user))
+      .pipe(
+        takeUntil(this.queryCancel$),
+        takeUntil(this.sessionReset$),
+        takeUntilDestroyed(this.destroyRef)
+      )
+      .subscribe({
+        next: (res) => {
+          this.stopLoadingTimer();
+          this.result.set({
+            summary: `${res.operation} on ${res.target_table} succeeded (${res.affected_rows} row(s) affected).`,
+            columns: ['operation', 'target_table', 'affected_rows', 'validated_sql'],
+            rows: [
+              {
+                operation: res.operation,
+                target_table: res.target_table,
+                affected_rows: res.affected_rows,
+                validated_sql: res.validated_sql,
+              },
+            ],
+            trace: res.trace,
+          });
+          this.refreshAdminAuditLogs();
+        },
+        error: (err: HttpErrorResponse) =>
+          this.handleQueryFailure(err, 'Write SQL request failed.'),
+      });
   }
 
   toggleTheme(): void {
@@ -232,32 +241,43 @@ export class AppComponent implements OnInit {
       this.loginError.set('Both username and password are required.');
       return;
     }
+    this.sessionReset$.next();
+    this.queryCancel$.next();
+    this.stopLoadingTimer();
     this.loginLoading.set(true);
     this.loginError.set(null);
 
-    this.api.login(creds.username.trim(), creds.password).subscribe({
-      next: (res) => {
-        this.token.set(res.access_token);
-        this.currentUser.set(res.user);
-        localStorage.setItem(TOKEN_STORAGE_KEY, res.access_token);
-        this.loginLoading.set(false);
-        this.resetWorkspaceState();
-        this.loadSamples();
-        if (res.user.role === 'ADMIN') {
-          this.loadAuditLogs();
-        }
-      },
-      error: (err: HttpErrorResponse) => {
-        this.loginLoading.set(false);
-        this.loginError.set(
-          this.extractErrorMessage(err, 'Login failed. Verify username and password.')
-        );
-      },
-    });
+    this.api
+      .login(creds.username.trim(), creds.password)
+      .pipe(takeUntilDestroyed(this.destroyRef))
+      .subscribe({
+        next: (res) => {
+          this.token.set(res.access_token);
+          this.currentUser.set(res.user);
+          localStorage.removeItem(TOKEN_STORAGE_KEY);
+          sessionStorage.setItem(TOKEN_STORAGE_KEY, res.access_token);
+          this.loginLoading.set(false);
+          this.resetWorkspaceState();
+          this.loadSamples();
+          if (res.user.role === 'ADMIN') {
+            this.loadAuditLogs();
+          }
+        },
+        error: (err: HttpErrorResponse) => {
+          this.loginLoading.set(false);
+          this.loginError.set(
+            this.extractErrorMessage(err, 'Login failed. Verify username and password.')
+          );
+        },
+      });
   }
 
   logout(): void {
+    this.queryCancel$.next();
+    this.sessionReset$.next();
+    this.stopLoadingTimer();
     localStorage.removeItem(TOKEN_STORAGE_KEY);
+    sessionStorage.removeItem(TOKEN_STORAGE_KEY);
     this.token.set(null);
     this.currentUser.set(null);
     this.samples.set([]);
@@ -284,6 +304,8 @@ export class AppComponent implements OnInit {
       return;
     }
 
+    this.queryCancel$.next();
+    this.stopLoadingTimer();
     this.queryLoading.set(true);
     this.queryError.set(null);
     this.sortColumn.set(null);
@@ -291,44 +313,33 @@ export class AppComponent implements OnInit {
     this.selectedRow.set(null);
     this.tableFilter.set('');
 
-    if (this.skeletonTimer) clearTimeout(this.skeletonTimer);
     this.skeletonTimer = setTimeout(() => {
       if (this.queryLoading()) {
         this.showSkeleton.set(true);
       }
     }, 150);
 
-    const spoofTarget: TenantId | null = this.simulateSpoof()
-      ? user.tenant_id === 'tenant_alpha'
-        ? 'tenant_beta'
-        : 'tenant_alpha'
-      : null;
-
-    this.api.query(tok, prompt, spoofTarget).subscribe({
-      next: (res) => {
-        this.stopLoadingTimer();
-        this.result.set(res);
-        if (user.role === 'ADMIN') {
-          this.loadAuditLogs();
-        }
-      },
-      error: (err: HttpErrorResponse) => {
-        this.stopLoadingTimer();
-        this.result.set(null);
-        this.queryError.set({
-          status: err.status,
-          message: this.extractErrorMessage(err, 'Request blocked by security policy.'),
-        });
-        if (user.role === 'ADMIN') {
-          this.loadAuditLogs();
-        }
-      },
-    });
+    this.api
+      .query(tok, prompt, this.resolveSpoofTenant(user))
+      .pipe(
+        takeUntil(this.queryCancel$),
+        takeUntil(this.sessionReset$),
+        takeUntilDestroyed(this.destroyRef)
+      )
+      .subscribe({
+        next: (res) => {
+          this.stopLoadingTimer();
+          this.result.set(res);
+          this.refreshAdminAuditLogs();
+        },
+        error: (err: HttpErrorResponse) =>
+          this.handleQueryFailure(err, 'Request blocked by security policy.'),
+      });
   }
 
   recoverFromDenial(): void {
     this.queryError.set(null);
-    const firstSafe = this.samples().find((s) => !s.domain.toLowerCase().includes('test'));
+    const firstSafe = this.samples().find((s) => !isSecurityTestSample(s));
     if (firstSafe) {
       this.question.set(firstSafe.question);
     }
@@ -370,8 +381,9 @@ export class AppComponent implements OnInit {
 
     const cols = res.columns;
     const escapeCell = (v: unknown): string => {
-      const s = v === null || v === undefined ? '' : String(v);
-      return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+      const raw = v === null || v === undefined ? '' : String(v);
+      const safe = /^[\t\r ]*[=+\-@]|^[\t\r]/.test(raw) ? `'${raw}` : raw;
+      return /[",\r\n]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
     };
     const lines = [
       cols.map(escapeCell).join(','),
@@ -389,19 +401,46 @@ export class AppComponent implements OnInit {
   loadAuditLogs(): void {
     const tok = this.token();
     if (!tok) return;
-    this.api.getAuditLogs(tok).subscribe({
-      next: (logs) => this.auditLogs.set(logs),
-      error: () => this.auditLogs.set([]),
-    });
+    this.api
+      .getAuditLogs(tok)
+      .pipe(takeUntil(this.sessionReset$), takeUntilDestroyed(this.destroyRef))
+      .subscribe({
+        next: (logs) => this.auditLogs.set(logs),
+        error: () => this.auditLogs.set([]),
+      });
   }
 
   private loadSamples(): void {
     const tok = this.token();
     if (!tok) return;
-    this.api.getSamples(tok).subscribe({
-      next: (items) => this.samples.set(items),
-      error: () => this.samples.set([]),
+    this.api
+      .getSamples(tok)
+      .pipe(takeUntil(this.sessionReset$), takeUntilDestroyed(this.destroyRef))
+      .subscribe({
+        next: (items) => this.samples.set(items),
+        error: () => this.samples.set([]),
+      });
+  }
+
+  private resolveSpoofTenant(user: UserPrincipal): TenantId | null {
+    if (!this.simulateSpoof()) return null;
+    return user.tenant_id === 'tenant_alpha' ? 'tenant_beta' : 'tenant_alpha';
+  }
+
+  private handleQueryFailure(err: HttpErrorResponse, fallback: string): void {
+    this.stopLoadingTimer();
+    this.result.set(null);
+    this.queryError.set({
+      status: err.status,
+      message: this.extractErrorMessage(err, fallback),
     });
+    this.refreshAdminAuditLogs();
+  }
+
+  private refreshAdminAuditLogs(): void {
+    if (this.currentUser()?.role === 'ADMIN') {
+      this.loadAuditLogs();
+    }
   }
 
   private extractErrorMessage(err: HttpErrorResponse, fallback: string): string {

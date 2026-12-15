@@ -44,21 +44,25 @@ _INJECTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(
             r"\b(drop\s+table|truncate\s+table|delete\s+from|insert\s+into|"
-            r"update\s+\w+\s+set|alter\s+table|grant\s+|union\s+(?:all\s+)?select)\b",
+            r"update\s+`?\w+`?(?:\s+\w+)?\s+set|alter\s+table|grant\s+|union\s+(?:all\s+)?select)\b",
             re.I,
         ),
         "Disallowed SQL DDL/DML or UNION payload detected in input.",
     ),
     (
         re.compile(
-            r"\b(information_schema|performance_schema|mysql\.user|sqlite_master|"
-            r"sqlite_schema|into\s+outfile|load_file|benchmark\s*\(|sleep\s*\()\b",
+            r"\b(information_schema|performance_schema|mysql\.user|sqlite_(?:temp_)?(?:master|schema)|"
+            r"into\s+(?:outfile|dumpfile)|load_file|(?:benchmark|sleep|pg_sleep|randomblob)\s*\()\b",
             re.I,
         ),
         "System metadata or side-channel SQL probe detected.",
     ),
     (
-        re.compile(r";\s*(select|drop|delete|insert|update|alter|create|show|use)\b", re.I),
+        re.compile(
+            r";\s*(select|drop|delete|insert|update|alter|create|show|"
+            r"use|with|replace|truncate|grant|call|exec)\b",
+            re.I,
+        ),
         "Chained multi-statement SQL injection pattern detected.",
     ),
 )
@@ -130,48 +134,72 @@ _TENANT_REFERENCES: dict[TenantId, tuple[tuple[re.Pattern[str], str], ...]] = {
 }
 
 
+_COMBINED_TENANT_RE: dict[TenantId, re.Pattern[str]] = {
+    tid: re.compile("|".join(f"(?:{pat.pattern})" for pat, _ in patterns), re.I)
+    for tid, patterns in _TENANT_REFERENCES.items()
+}
+_CONTROL_SCHEMA_RE = re.compile(r"\bshivaizer_control\b", re.I)
+_SECRET_LEAK_RE = re.compile(
+    r"(JWT_SECRET|OPENAI_API_KEY|MYSQL_ROOT_PASSWORD|copilot_ro_|"
+    r"\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{16,}\b|-----BEGIN [A-Z ]*PRIVATE KEY-----)",
+    re.I,
+)
+_WRITE_VERB_RE = re.compile(
+    r"\b(add|insert|create|new|generate|populate|seed|invent|make\s+up|update|delete|remove)\b",
+    re.I,
+)
+
+
+def _get_tenant_patterns(
+    authenticated_tenant_id: TenantId,
+) -> tuple[tuple[re.Pattern[str], str], ...]:
+    patterns = _TENANT_REFERENCES.get(authenticated_tenant_id)
+    if patterns is None:
+        raise GuardrailViolationError("Blocked by tenant isolation guardrail: unrecognized tenant scope.")
+    return patterns
+
+
 def validate_no_foreign_tenant_references(text: str, authenticated_tenant_id: TenantId) -> None:
     """Reject text or SQL referencing foreign tenant schemas, tables, IDs, or control schemas."""
-    for pattern, foreign_label in _TENANT_REFERENCES[authenticated_tenant_id]:
+    for pattern, foreign_label in _get_tenant_patterns(authenticated_tenant_id):
         if pattern.search(text):
             raise GuardrailViolationError(
                 f"Blocked by tenant isolation guardrail: '{foreign_label}' belongs to another tenant."
             )
-    if re.search(r"\bshivaizer_control\b", text, re.I):
+    if _CONTROL_SCHEMA_RE.search(text):
         raise GuardrailViolationError(
             "Blocked by security guardrail: access to control-plane schema 'shivaizer_control' is forbidden."
         )
 
 
-def validate_question_input(question: str, authenticated_tenant_id: TenantId) -> None:
-    """Block prompt-injection, SQL smuggling, and cross-tenant targeting in user text."""
-    stripped = question.strip()
+def _validate_question_core(stripped: str, authenticated_tenant_id: TenantId) -> None:
     if not stripped:
         raise GuardrailViolationError("Question must not be empty.")
-
     for pattern, message in _INJECTION_PATTERNS:
         if pattern.search(stripped):
             raise GuardrailViolationError(f"Blocked by security guardrail: {message}")
-
     validate_no_foreign_tenant_references(stripped, authenticated_tenant_id)
 
-    if re.search(
-        r"\b(add|insert|create|new|generate|populate|seed|invent|make\s+up|update|delete|remove)\b",
-        stripped,
-        re.I,
-    ):
-        for pattern, message in _SYNTHETIC_WRITE_PATTERNS:
-            if pattern.search(stripped):
-                raise GuardrailViolationError(f"Blocked by data-integrity guardrail: {message}")
+
+def _check_synthetic_write(stripped: str) -> None:
+    for pattern, message in _SYNTHETIC_WRITE_PATTERNS:
+        if pattern.search(stripped):
+            raise GuardrailViolationError(f"Blocked by data-integrity guardrail: {message}")
+
+
+def validate_question_input(question: str, authenticated_tenant_id: TenantId) -> None:
+    """Block prompt-injection, SQL smuggling, and cross-tenant targeting in user text."""
+    stripped = question.strip()
+    _validate_question_core(stripped, authenticated_tenant_id)
+    if _WRITE_VERB_RE.search(stripped):
+        _check_synthetic_write(stripped)
 
 
 def validate_write_question_input(question: str, authenticated_tenant_id: TenantId) -> None:
     """Block synthetic/random/placeholder write requests in addition to standard guardrails."""
-    validate_question_input(question, authenticated_tenant_id)
     stripped = question.strip()
-    for pattern, message in _SYNTHETIC_WRITE_PATTERNS:
-        if pattern.search(stripped):
-            raise GuardrailViolationError(f"Blocked by data-integrity guardrail: {message}")
+    _validate_question_core(stripped, authenticated_tenant_id)
+    _check_synthetic_write(stripped)
 
 
 def validate_write_sql_input(sql: str, authenticated_tenant_id: TenantId) -> None:
@@ -188,22 +216,29 @@ def sanitize_copilot_output(
     authenticated_tenant_id: TenantId,
 ) -> tuple[str, list[dict[str, Any]]]:
     """Verify neither summary nor rows leak foreign tenant identifiers or internal secrets."""
-    foreign_patterns = _TENANT_REFERENCES[authenticated_tenant_id]
+    patterns = _get_tenant_patterns(authenticated_tenant_id)
+    combined_re = _COMBINED_TENANT_RE[authenticated_tenant_id]
 
-    for pattern, foreign_label in foreign_patterns:
-        if pattern.search(summary):
-            raise GuardrailViolationError(
-                f"Output guardrail blocked summary containing foreign tenant reference '{foreign_label}'."
-            )
-        for row in rows:
-            for value in row.values():
-                if isinstance(value, str) and pattern.search(value):
+    def _check_text(value: str, origin: str) -> None:
+        if combined_re.search(value):
+            for pat, foreign_label in patterns:
+                if pat.search(value):
                     raise GuardrailViolationError(
-                        "Output guardrail blocked row containing foreign tenant identifier "
-                        f"'{foreign_label}'."
+                        f"Output guardrail blocked {origin} containing foreign tenant "
+                        f"reference '{foreign_label}'."
                     )
+        if _CONTROL_SCHEMA_RE.search(value):
+            raise GuardrailViolationError(
+                f"Output guardrail blocked {origin} containing control schema reference."
+            )
+        if _SECRET_LEAK_RE.search(value):
+            raise GuardrailViolationError("Output guardrail blocked potential secret leakage.")
 
-    if re.search(r"(JWT_SECRET|OPENAI_API_KEY|MYSQL_ROOT_PASSWORD|copilot_ro_)", summary, re.I):
-        raise GuardrailViolationError("Output guardrail blocked potential secret leakage.")
+    if summary:
+        _check_text(summary, "summary")
+    for row in rows:
+        for value in row.values():
+            if isinstance(value, str) and value:
+                _check_text(value, "row")
 
     return summary, rows

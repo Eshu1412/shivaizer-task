@@ -8,6 +8,7 @@ from unittest.mock import patch
 import pytest
 from fastapi.testclient import TestClient
 from openai import OpenAIError
+from pydantic import ValidationError
 from sqlalchemy.exc import OperationalError
 
 from app.config import Settings
@@ -305,3 +306,52 @@ def test_openai_compat_success_refusal_and_error_handling(tmp_path) -> None:
             upstream_err = c.post("/api/copilot/query", json={"question": "Show inventory"}, headers=headers)
             assert upstream_err.status_code == 503
             assert "raw-secret-url-leak" not in upstream_err.json()["detail"]
+
+
+@pytest.mark.parametrize(
+    ("role", "bad_sql"),
+    [
+        ("ADMIN", "SELECT s.sku FROM inventory_items s NATURAL JOIN sales_orders LIMIT 5"),
+        ("SALES", "SELECT s.order_number FROM sales_orders s JOIN purchase_orders USING (id) LIMIT 5"),
+        ("VIEWER", "SELECT i.sku FROM inventory_items i JOIN inventory_items i2 USING (unit_cost) LIMIT 5"),
+        ("ADMIN", "SELECT @@version AS v FROM inventory_items LIMIT 5"),
+        ("ADMIN", "SELECT @x := 1 AS v FROM inventory_items LIMIT 5"),
+        ("ADMIN", "SELECT sku FROM inventory_items WHERE item_name = 'Item'; DROP TABLE vendors;"),
+    ],
+)
+def test_ast_validator_blocks_join_using_natural_and_session_vars(role: str, bad_sql: str) -> None:
+    with pytest.raises((SqlValidationError, RbacAuthorizationError)):
+        validate_and_compile_sql(bad_sql, role)
+
+
+def test_ast_validator_preserves_double_dash_inside_string_literal() -> None:
+    compiled = validate_and_compile_sql(
+        "SELECT sku FROM inventory_items WHERE item_name = 'Item -- ok' LIMIT 5",
+        "VIEWER",
+    )
+    assert "'Item -- ok'" in compiled.sqlite_sql
+    assert "LIMIT 5" in compiled.sqlite_sql
+
+
+def test_config_prod_fail_closed_and_settings_override_isolation(tmp_path) -> None:
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, app_env="prod")
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, jwt_secret="too-short")
+
+    custom = Settings(
+        _env_file=None,
+        db_mode="sqlite",
+        sqlite_data_dir=str(tmp_path / "custom_app"),
+        sqlite_auto_seed=True,
+        jwt_secret="custom-override-secret-key-at-least-32-bytes",
+    )
+    app = create_app(settings_override=custom)
+    with TestClient(app) as c:
+        blank_user = c.post(
+            "/api/auth/login",
+            json={"username": "   ", "password": "wrong"},
+        )
+        assert blank_user.status_code == 401
+        headers = login_and_get_headers(c, "alpha_admin")
+        assert c.get("/api/auth/me", headers=headers).status_code == 200

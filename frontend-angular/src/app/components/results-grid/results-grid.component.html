@@ -26,7 +26,7 @@
       <div class="toolbar-left">
         <h2>Results</h2>
         <span class="row-counter">
-          {{ filteredRows().length }}<ng-container *ngIf="tableFilter()"> / {{ result()!.rows.length }}</ng-container> rows
+          {{ filteredRows().length }}@if (tableFilter()) { / {{ result()!.rows.length }}} rows
         </span>
       </div>
 

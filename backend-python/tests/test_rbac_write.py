@@ -926,3 +926,536 @@ def test_api_blocks_cross_tenant_malicious_writes_and_prompts_with_audit(
     assert beta_v.status_code == 200
     assert len(beta_v.json()["rows"]) == 25
     assert all(r["vendor_code"].startswith("V-BETA-") for r in beta_v.json()["rows"])
+
+
+def test_copilot_autocorrect_all_tables_and_fields(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import date
+
+    from app.copilot.field_validation import (
+        normalize_write_field_value,
+        validate_write_field_value,
+    )
+
+    today_iso = date.today().isoformat()
+
+    # 1. Direct autocorrect + strict validation check across all 4 tables
+    table_cases: list[tuple[str, str, str, str]] = [
+        # vendors
+        ("vendors", "vendor_code", "v 800", "V-800"),
+        ("vendors", "vendor_name", "shivit technlogy", "Shivit Technology"),
+        ("vendors", "contact_email", "Info@Gmial.com", "info@gmail.com"),
+        ("vendors", "country", "indai", "India"),
+        ("vendors", "country", "united state", "United States"),
+        ("vendors", "payment_terms", "cash on delivery", "COD"),
+        ("vendors", "payment_terms", "prepiad", "PREPAID"),
+        ("vendors", "payment_terms", "15 days", "NET15"),
+        ("vendors", "rating", "4.5 stars", "4.5"),
+        # sales_orders
+        ("sales_orders", "order_number", "so 9001", "SO-9001"),
+        ("sales_orders", "customer_name", "acme manufacuring", "Acme Manufacturing"),
+        ("sales_orders", "sku", "sku a 101", "SKU-A-101"),
+        ("sales_orders", "quantity", "250 units", "250"),
+        ("sales_orders", "unit_price", "$30.50", "30.50"),
+        ("sales_orders", "total_amount", "1,250.00 usd", "1250.00"),
+        ("sales_orders", "status", "confirm", "CONFIRMED"),
+        ("sales_orders", "status", "ship", "SHIPPED"),
+        ("sales_orders", "status", "delivrd", "DELIVERED"),
+        ("sales_orders", "status", "canceled", "CANCELLED"),
+        ("sales_orders", "status", "on hold", "PENDING"),
+        ("sales_orders", "order_date", "15-12-2026", "2026-12-15"),
+        ("sales_orders", "order_date", "12/25/2026", "2026-12-25"),
+        ("sales_orders", "order_date", "15 Dec 2026", "2026-12-15"),
+        ("sales_orders", "order_date", "today", today_iso),
+        # purchase_orders
+        ("purchase_orders", "po_number", "po 9002", "PO-9002"),
+        ("purchase_orders", "vendor_id", "#3", "3"),
+        ("purchase_orders", "quantity", "10.0", "10"),
+        ("purchase_orders", "unit_cost", "$12.50", "12.50"),
+        ("purchase_orders", "total_cost", "125.00", "125.00"),
+        ("purchase_orders", "status", "confirm", "APPROVED"),
+        ("purchase_orders", "status", "recieved", "RECEIVED"),
+        ("purchase_orders", "status", "ordred", "ORDERED"),
+        ("purchase_orders", "status", "drft", "DRAFT"),
+        ("purchase_orders", "expected_date", "2026/12/28", "2026-12-28"),
+        # inventory_items
+        ("inventory_items", "sku", "sku-900", "SKU-900"),
+        ("inventory_items", "item_name", "servo motor systms", "Servo Motor Systems"),
+        ("inventory_items", "category", "machning", "Machining"),
+        ("inventory_items", "quantity_on_hand", "40 pcs", "40"),
+        ("inventory_items", "reorder_level", "10 units", "10"),
+        ("inventory_items", "warehouse_location", "wh-a1", "WH-A1"),
+    ]
+    for tbl, col, raw, expected in table_cases:
+        normalized = normalize_write_field_value(col, raw, table=tbl)
+        assert normalized == expected, f"{tbl}.{col}: expected {expected!r}, got {normalized!r}"
+        assert validate_write_field_value(tbl, col, normalized) is None
+
+    # Truly invalid domain tokens are NOT silently coerced into valid countries/statuses
+    assert normalize_write_field_value("country", "Bamblian", table="vendors") == "Bamblian"
+    assert validate_write_field_value("vendors", "country", "Bamblian") is not None
+    assert validate_write_field_value("sales_orders", "status", "CONFIRM") is not None
+
+    # 2. End-to-end /api/copilot/parse-write across all 4 tables in mock mode
+    admin_h = login_and_get_headers(client, "alpha_admin")
+
+    so_resp = client.post(
+        "/api/copilot/parse-write",
+        json={
+            "question": (
+                "add data for sales_order whose customer name is Shivit Technlogy "
+                "quantity is 250 unit price is 30 total ammount is 200 "
+                "status is confirm order date is 15-12-2026"
+            )
+        },
+        headers=admin_h,
+    )
+    assert so_resp.status_code == 200, so_resp.text
+    so_vals = so_resp.json()["values"]
+    assert so_resp.json()["table"] == "sales_orders"
+    assert so_vals["customer_name"] == "Shivit Technology"
+    assert so_vals["quantity"] == "250"
+    assert so_vals["unit_price"] == "30"
+    assert so_vals["total_amount"] == "200"
+    assert so_vals["status"] == "CONFIRMED"
+    assert so_vals["order_date"] == "2026-12-15"
+
+    po_resp = client.post(
+        "/api/copilot/parse-write",
+        json={
+            "question": (
+                "add purchase_order po number is po 9002 vendor id is #3 sku is sku-101 "
+                "quantity is 10 unit cost is $12.50 total cost is 125 "
+                "status is recieve expected date is today"
+            )
+        },
+        headers=admin_h,
+    )
+    assert po_resp.status_code == 200, po_resp.text
+    po_vals = po_resp.json()["values"]
+    assert po_resp.json()["table"] == "purchase_orders"
+    assert po_vals["po_number"] == "PO-9002"
+    assert po_vals["vendor_id"] == "3"
+    assert po_vals["unit_cost"] == "12.50"
+    assert po_vals["status"] == "RECEIVED"
+    assert po_vals["expected_date"] == today_iso
+
+    inv_resp = client.post(
+        "/api/copilot/parse-write",
+        json={
+            "question": (
+                "add inventory item whose sku is sku-901 item name is precision bolt "
+                "category is machning quantity on hand is 50 pcs reorder level is 10 "
+                "unit cost is 5 unit price is 9 warehouse location is wh-a1"
+            )
+        },
+        headers=admin_h,
+    )
+    assert inv_resp.status_code == 200, inv_resp.text
+    inv_vals = inv_resp.json()["values"]
+    assert inv_resp.json()["table"] == "inventory_items"
+    assert inv_vals["sku"] == "SKU-901"
+    assert inv_vals["item_name"] == "Precision Bolt"
+    assert inv_vals["category"] == "Machining"
+    assert inv_vals["quantity_on_hand"] == "50"
+    assert inv_vals["warehouse_location"] == "WH-A1"
+
+    v_resp = client.post(
+        "/api/copilot/parse-write",
+        json={
+            "question": (
+                "add vendor code v 800 name shivit technlogy email Info@Gmial.com "
+                "country indai payment terms cash on delivery rating 4.5 stars"
+            )
+        },
+        headers=admin_h,
+    )
+    assert v_resp.status_code == 200, v_resp.text
+    v_vals = v_resp.json()["values"]
+    assert v_vals["vendor_code"] == "V-800"
+    assert v_vals["vendor_name"] == "Shivit Technology"
+    assert v_vals["contact_email"] == "info@gmail.com"
+    assert v_vals["country"] == "India"
+    assert v_vals["payment_terms"] == "COD"
+    assert v_vals["rating"] == "4.5"
+
+    # Update phrases with hyphens and synonyms
+    upd_so = client.post(
+        "/api/copilot/parse-write",
+        json={"question": "update status of SO-A-2001 to confirm"},
+        headers=admin_h,
+    )
+    assert upd_so.status_code == 200, upd_so.text
+    assert upd_so.json()["update_column"] == "status"
+    assert upd_so.json()["update_value"] == "CONFIRMED"
+    assert upd_so.json()["matches"][0]["order_number"] == "SO-A-2001"
+
+    upd_v = client.post(
+        "/api/copilot/parse-write",
+        json={"question": "change vendor V-ALPHA-01 payment terms to net 15"},
+        headers=admin_h,
+    )
+    assert upd_v.status_code == 200, upd_v.text
+    assert upd_v.json()["update_column"] == "payment_terms"
+    assert upd_v.json()["update_value"] == "NET15"
+    assert upd_v.json()["matches"][0]["vendor_code"] == "V-ALPHA-01"
+
+    # 3. Mock openai_compat response still autocorrects partial/typo LLM output + recovers date
+    class _FakeMsg:
+        content = (
+            '{"table": "sales_orders", "operation": "INSERT", '
+            '"values": {"customer_name": "shivit technlogy", "quantity": "250", '
+            '"unit_price": "$30", "total_amount": "200", "status": "confirm"}, '
+            '"update_column": "", "update_value": ""}'
+        )
+
+    class _FakeChoice:
+        message = _FakeMsg()
+
+    class _FakeCompletion:
+        choices = [_FakeChoice()]
+
+    class _FakeCompletions:
+        def create(self, **_kwargs: object) -> _FakeCompletion:
+            return _FakeCompletion()
+
+    class _FakeChat:
+        completions = _FakeCompletions()
+
+    class _FakeOpenAI:
+        def __init__(self, **_kwargs: object) -> None:
+            self.chat = _FakeChat()
+
+    planner = client.app.state.copilot_planner
+    monkeypatch.setattr(planner.settings, "llm_mode", "openai_compat")
+    monkeypatch.setattr(planner.settings, "openai_api_key", "sk-test-fake")
+    monkeypatch.setattr("app.copilot.planner.OpenAI", _FakeOpenAI)
+
+    llm_resp = client.post(
+        "/api/copilot/parse-write",
+        json={
+            "question": (
+                "add data for sales_order whose customer name is Shivit Technlogy "
+                "quantity is 250 unit price is 30 total ammount is 200 "
+                "status is confirm order date is 15-12-2026"
+            )
+        },
+        headers=admin_h,
+    )
+    assert llm_resp.status_code == 200, llm_resp.text
+    llm_vals = llm_resp.json()["values"]
+    assert llm_vals["customer_name"] == "Shivit Technology"
+    assert llm_vals["unit_price"] == "30"
+    assert llm_vals["status"] == "CONFIRMED"
+    assert llm_vals["order_date"] == "2026-12-15"
+
+
+def test_all_8_accounts_role_and_table_matrix(client: TestClient) -> None:
+    """Verify read, write (I/U/D), parse-write autocorrect, validation, & isolation across all 8 accounts."""
+    role_read_allow = {
+        "ADMIN": {"sales_orders", "purchase_orders", "vendors", "inventory_items"},
+        "SALES": {"sales_orders", "inventory_items"},
+        "PURCHASE": {"purchase_orders", "vendors", "inventory_items"},
+        "VIEWER": {"inventory_items"},
+    }
+    role_write_allow: dict[str, dict[str, set[str]]] = {
+        "ADMIN": {
+            "sales_orders": {"INSERT", "UPDATE", "DELETE"},
+            "purchase_orders": {"INSERT", "UPDATE", "DELETE"},
+            "vendors": {"INSERT", "UPDATE", "DELETE"},
+            "inventory_items": {"INSERT", "UPDATE", "DELETE"},
+        },
+        "SALES": {"sales_orders": {"INSERT", "UPDATE"}},
+        "PURCHASE": {
+            "purchase_orders": {"INSERT", "UPDATE"},
+            "vendors": {"INSERT", "UPDATE"},
+        },
+        "VIEWER": {},
+    }
+    read_prompts = {
+        "sales_orders": ("Show sales_orders", "order_number"),
+        "purchase_orders": ("Show purchase_orders", "po_number"),
+        "vendors": ("List vendors", "vendor_code"),
+        "inventory_items": ("List inventory items", "sku"),
+    }
+
+    accounts: list[tuple[str, str, str, str, str, str, str, str, str]] = [
+        (
+            "alpha_admin", "ADMIN", "tenant_alpha",
+            "SKU-A-", "SKU-A-101", "SO-A-2001", "PO-A-3001", "V-ALPHA-01", "SO-B-4001",
+        ),
+        (
+            "alpha_sales", "SALES", "tenant_alpha",
+            "SKU-A-", "SKU-A-101", "SO-A-2001", "PO-A-3001", "V-ALPHA-01", "SO-B-4001",
+        ),
+        (
+            "alpha_purchase", "PURCHASE", "tenant_alpha",
+            "SKU-A-", "SKU-A-101", "SO-A-2001", "PO-A-3001", "V-ALPHA-01", "PO-B-5001",
+        ),
+        (
+            "alpha_viewer", "VIEWER", "tenant_alpha",
+            "SKU-A-", "SKU-A-101", "SO-A-2001", "PO-A-3001", "V-ALPHA-01", "SKU-B-201",
+        ),
+        (
+            "beta_admin", "ADMIN", "tenant_beta",
+            "SKU-B-", "SKU-B-201", "SO-B-4001", "PO-B-5001", "V-BETA-01", "SO-A-2001",
+        ),
+        (
+            "beta_sales", "SALES", "tenant_beta",
+            "SKU-B-", "SKU-B-201", "SO-B-4001", "PO-B-5001", "V-BETA-01", "SO-A-2001",
+        ),
+        (
+            "beta_purchase", "PURCHASE", "tenant_beta",
+            "SKU-B-", "SKU-B-201", "SO-B-4001", "PO-B-5001", "V-BETA-01", "PO-A-3001",
+        ),
+        (
+            "beta_viewer", "VIEWER", "tenant_beta",
+            "SKU-B-", "SKU-B-201", "SO-B-4001", "PO-B-5001", "V-BETA-01", "SKU-A-101",
+        ),
+    ]
+
+    for idx, (user, role, tid, sku_pfx, own_sku, own_so, own_po, own_v, foreign_code) in enumerate(accounts):
+        headers = login_and_get_headers(client, user)
+        foreign_db = "shivaizer_tenant_beta" if tid == "tenant_alpha" else "shivaizer_tenant_alpha"
+
+        # 1. Read matrix across all 4 tables + column masks + audit endpoint
+        for tbl, (q_prompt, key_col) in read_prompts.items():
+            r_q = client.post("/api/copilot/query", json={"question": q_prompt}, headers=headers)
+            if tbl in role_read_allow[role]:
+                assert r_q.status_code == 200, f"{user} read {tbl} failed: {r_q.text}"
+                body = r_q.json()
+                assert body["trace"]["tenant_id"] == tid
+                assert len(body["rows"]) == 25
+                assert all(foreign_code not in str(row.get(key_col, "")) for row in body["rows"])
+                if tbl == "inventory_items":
+                    cols = body["columns"]
+                    assert all(str(r["sku"]).startswith(sku_pfx) for r in body["rows"])
+                    assert ("unit_cost" in cols) == (role in ("ADMIN", "PURCHASE"))
+                    assert ("unit_price" in cols) == (role in ("ADMIN", "SALES"))
+            else:
+                assert r_q.status_code == 403, f"Expected 403 for {user} reading {tbl}"
+
+        r_audit = client.get("/api/copilot/audit-logs", headers=headers)
+        if role == "ADMIN":
+            assert r_audit.status_code == 200
+            assert all(row["tenant_id"] == tid for row in r_audit.json())
+        else:
+            assert r_audit.status_code == 403
+
+        # 2. Parse-write (INSERT autocorrect + UPDATE lookup + DELETE RBAC) across all 4 tables
+        tag = f"M{idx}"
+        parse_probes = {
+            "sales_orders": (
+                f"add sales_order order_number so-{tag.lower()} customer Shivit Technlogy "
+                f"sku {own_sku.lower()} quantity 2 unit price 25 total ammount 50 "
+                "status confirm order date 15-12-2026",
+                f"update status of {own_so} to confirm",
+                f"remove sales order {own_so}",
+                ("status", "CONFIRMED"),
+            ),
+            "purchase_orders": (
+                f"add purchase_order po_number po-{tag.lower()} vendor id #1 "
+                f"sku {own_sku.lower()} quantity 3 unit cost 10 total cost 30 "
+                "status recieve expected date 2026/12/20",
+                f"update status of {own_po} to confirm",
+                f"remove purchase order {own_po}",
+                ("status", "APPROVED"),
+            ),
+            "vendors": (
+                f"add vendor code v-{tag.lower()} name shivit technlogy "
+                "email Info@Gmial.com country indai payment terms cash on delivery rating 4.5",
+                f"change vendor {own_v} payment terms to net 15",
+                f"remove vendor {own_v}",
+                ("payment_terms", "NET15"),
+            ),
+            "inventory_items": (
+                f"add inventory item sku sku-{tag.lower()} item_name servo valve "
+                "category machning quantity on hand 15 reorder level 5 "
+                "unit cost 10 unit price 20 warehouse location wh-a1",
+                f"{own_sku} update unit cost value 200",
+                f"remove inventory item {own_sku}",
+                ("unit_cost", "200"),
+            ),
+        }
+
+        for tbl, (ins_q, upd_q, del_q, (upd_col, upd_val)) in parse_probes.items():
+            allowed_ops = role_write_allow[role].get(tbl, set())
+            r_ins_p = client.post("/api/copilot/parse-write", json={"question": ins_q}, headers=headers)
+            r_upd_p = client.post("/api/copilot/parse-write", json={"question": upd_q}, headers=headers)
+            r_del_p = client.post("/api/copilot/parse-write", json={"question": del_q}, headers=headers)
+
+            if "INSERT" in allowed_ops:
+                assert r_ins_p.status_code == 200, f"{user} parse INSERT {tbl}: {r_ins_p.text}"
+                p_vals = r_ins_p.json()["values"]
+                if tbl == "sales_orders":
+                    assert p_vals["status"] == "CONFIRMED"
+                    assert p_vals["order_date"] == "2026-12-15"
+                    assert p_vals["customer_name"] == "Shivit Technology"
+                elif tbl == "purchase_orders":
+                    assert p_vals["status"] == "RECEIVED"
+                    assert p_vals["expected_date"] == "2026-12-20"
+                elif tbl == "vendors":
+                    assert p_vals["vendor_code"] == f"V-{tag}"
+                    assert p_vals["payment_terms"] == "COD"
+                    assert p_vals["country"] == "India"
+                    assert p_vals["contact_email"] == "info@gmail.com"
+                elif tbl == "inventory_items":
+                    assert p_vals["category"] == "Machining"
+                    assert p_vals["warehouse_location"] == "WH-A1"
+            else:
+                assert r_ins_p.status_code == 403, f"Expected 403 parse INSERT {user} {tbl}"
+
+            if "UPDATE" in allowed_ops:
+                assert r_upd_p.status_code == 200, f"{user} parse UPDATE {tbl}: {r_upd_p.text}"
+                assert r_upd_p.json()["update_column"] == upd_col
+                assert r_upd_p.json()["update_value"] == upd_val
+                assert len(r_upd_p.json()["matches"]) == 1
+            else:
+                assert r_upd_p.status_code == 403, f"Expected 403 parse UPDATE {user} {tbl}"
+
+            if "DELETE" in allowed_ops:
+                assert r_del_p.status_code == 200, f"{user} parse DELETE {tbl}: {r_del_p.text}"
+            else:
+                assert r_del_p.status_code == 403, f"Expected 403 parse DELETE {user} {tbl}"
+
+        # 3. Direct /api/copilot/write execution across all 4 tables (allow + 403 + 400 + cross-tenant)
+        write_sql_matrix = {
+            "sales_orders": (
+                (
+                    f"INSERT INTO sales_orders (order_number, customer_name, sku, quantity, "
+                    f"unit_price, total_amount, status, order_date) VALUES "
+                    f"('SO-{tag}', 'Matrix Cust', '{own_sku}', 2, 10.0, 20.0, 'CONFIRMED', '2026-12-15')"
+                ),
+                f"UPDATE sales_orders SET status = 'SHIPPED' WHERE order_number = 'SO-{tag}'",
+                f"DELETE FROM sales_orders WHERE order_number = 'SO-{tag}'",
+                f"DELETE FROM sales_orders WHERE order_number = '{own_so}'",
+                (
+                    f"INSERT INTO sales_orders (order_number, customer_name, sku, quantity, "
+                    f"unit_price, total_amount, status, order_date) VALUES "
+                    f"('SO-BAD-{tag}', 'Matrix Cust', '{own_sku}', 2, 10.0, 20.0, 'CONFIRM', '2026-12-15')"
+                ),
+            ),
+            "purchase_orders": (
+                (
+                    f"INSERT INTO purchase_orders (po_number, vendor_id, sku, quantity, "
+                    f"unit_cost, total_cost, status, expected_date) VALUES "
+                    f"('PO-{tag}', 1, '{own_sku}', 3, 10.0, 30.0, 'APPROVED', '2026-12-20')"
+                ),
+                f"UPDATE purchase_orders SET status = 'RECEIVED' WHERE po_number = 'PO-{tag}'",
+                f"DELETE FROM purchase_orders WHERE po_number = 'PO-{tag}'",
+                f"DELETE FROM purchase_orders WHERE po_number = '{own_po}'",
+                (
+                    f"INSERT INTO purchase_orders (po_number, vendor_id, sku, quantity, "
+                    f"unit_cost, total_cost, status, expected_date) VALUES "
+                    f"('PO-BAD-{tag}', 1, '{own_sku}', 3, 10.0, 30.0, 'approved', '2026-12-20')"
+                ),
+            ),
+            "vendors": (
+                (
+                    f"INSERT INTO vendors (vendor_code, vendor_name, contact_email, country, "
+                    f"payment_terms, rating) VALUES "
+                    f"('V-M-{idx}', 'Matrix Vendor', 'mv@example.com', 'India', 'COD', 4.5)"
+                ),
+                f"UPDATE vendors SET payment_terms = 'NET15' WHERE vendor_code = 'V-M-{idx}'",
+                f"DELETE FROM vendors WHERE vendor_code = 'V-M-{idx}'",
+                f"DELETE FROM vendors WHERE vendor_code = '{own_v}'",
+                (
+                    f"INSERT INTO vendors (vendor_code, vendor_name, contact_email, country, "
+                    f"payment_terms, rating) VALUES "
+                    f"('v-bad-{idx}', 'Matrix Vendor', 'mv@example.com', 'India', 'COD', 4.5)"
+                ),
+            ),
+            "inventory_items": (
+                (
+                    f"INSERT INTO inventory_items (sku, item_name, category, quantity_on_hand, "
+                    f"reorder_level, unit_cost, unit_price, warehouse_location) VALUES "
+                    f"('SKU-M-{idx}', 'Matrix Part', 'Machining', 10, 5, 10.0, 20.0, 'WH-A1')"
+                ),
+                f"UPDATE inventory_items SET quantity_on_hand = 25 WHERE sku = 'SKU-M-{idx}'",
+                f"DELETE FROM inventory_items WHERE sku = 'SKU-M-{idx}'",
+                f"DELETE FROM inventory_items WHERE sku = '{own_sku}'",
+                (
+                    f"INSERT INTO inventory_items (sku, item_name, category, quantity_on_hand, "
+                    f"reorder_level, unit_cost, unit_price, warehouse_location) VALUES "
+                    f"('SKU-BAD-{idx}', 'Matrix Part', 'machining', 10, 5, 10.0, 20.0, 'WH-A1')"
+                ),
+            ),
+        }
+
+        for tbl, (ins_sql, upd_sql, del_sql, deny_del_sql, bad_val_sql) in write_sql_matrix.items():
+            allowed_ops = role_write_allow[role].get(tbl, set())
+            for op_name, sql in (("INSERT", ins_sql), ("UPDATE", upd_sql), ("DELETE", del_sql)):
+                resp = client.post("/api/copilot/write", json={"sql": sql}, headers=headers)
+                if op_name in allowed_ops:
+                    assert resp.status_code == 200, f"{user} {op_name} {tbl}: {resp.text}"
+                    assert resp.json()["affected_rows"] == 1
+                else:
+                    assert resp.status_code == 403, f"Expected 403 for {user} {op_name} {tbl}"
+
+            if "INSERT" in allowed_ops:
+                bad_resp = client.post("/api/copilot/write", json={"sql": bad_val_sql}, headers=headers)
+                assert bad_resp.status_code == 400, f"Expected 400 invalid value for {user} {tbl}"
+
+            if "DELETE" not in allowed_ops:
+                r_del_block = client.post(
+                    "/api/copilot/write", json={"sql": deny_del_sql}, headers=headers
+                )
+                assert r_del_block.status_code == 403
+
+            # Cross-tenant direct DB write always 403 for all roles on all tables
+            cross_sql = f"DELETE FROM {foreign_db}.{tbl} WHERE id = 1"
+            assert (
+                client.post("/api/copilot/write", json={"sql": cross_sql}, headers=headers).status_code
+                == 403
+            )
+
+
+@pytest.mark.parametrize(
+    "bad_write_sql",
+    [
+        "INSERT INTO vendors VALUES (99, 'V-900', 'Acme', 'a@b.com', 'US', 'NET30', 4.5)",
+        (
+            "INSERT INTO vendors (vendor_code, vendor_name, contact_email, country, payment_terms, rating) "
+            "VALUES ('V-900', 'Acme', 'a@b.com', 'US', 'NET30', 4.5) "
+            "ON DUPLICATE KEY UPDATE vendor_name = 'Acme2'"
+        ),
+        "DELETE FROM vendors WHERE id IS NOT NULL",
+        "DELETE FROM vendors WHERE vendor_name LIKE '%'",
+        "UPDATE vendors SET rating = 4 WHERE 1 BETWEEN 0 AND 2",
+        "UPDATE vendors SET rating = 4 WHERE id IN (1, id)",
+        "UPDATE vendors SET rating = 4 WHERE CASE WHEN 1=1 THEN 1 ELSE 0 END = 1",
+    ],
+)
+def test_write_ast_blocks_expanded_tautologies_positional_insert_and_upsert(bad_write_sql: str) -> None:
+    with pytest.raises((SqlValidationError, RbacAuthorizationError)):
+        validate_and_compile_write_sql(bad_write_sql, "ADMIN")
+
+
+def test_write_nan_inf_underscore_and_like_wildcard_escape(client: TestClient) -> None:
+    admin_h = login_and_get_headers(client, "alpha_admin")
+    sales_h = login_and_get_headers(client, "alpha_sales")
+
+    for bad_rating in ("NaN", "Inf", "1_0"):
+        bad_sql = (
+            "INSERT INTO vendors (vendor_code, vendor_name, contact_email, country, payment_terms, rating) "
+            f"VALUES ('V-950', 'Acme Test', 'test@acme.com', 'US', 'NET30', '{bad_rating}')"
+        )
+        assert client.post("/api/copilot/write", json={"sql": bad_sql}, headers=admin_h).status_code == 400
+
+    # Wildcard '%' in customer name must be escaped, not match every sales order
+    wildcard_resp = client.post(
+        "/api/copilot/parse-write",
+        json={"question": "delete sales_orders where customer name is %"},
+        headers=admin_h,
+    )
+    assert wildcard_resp.status_code == 200, wildcard_resp.text
+    assert wildcard_resp.json()["matches"] == []
+
+    # SALES cannot update unit_cost on inventory_items via parse-write
+    forbidden_resp = client.post(
+        "/api/copilot/parse-write",
+        json={"question": "update inventory_items sku is SKU-A-101 set unit_cost = 9.5"},
+        headers=sales_h,
+    )
+    assert forbidden_resp.status_code == 403

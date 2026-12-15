@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
 
+from app.copilot.guardrails import GuardrailViolationError, sanitize_copilot_output
 from tests.conftest import login_and_get_headers
 
 
@@ -143,3 +144,12 @@ def test_query_param_and_auth_spoofing_ignored_and_logged(
     assert any("path=/api/auth/login" in msg and "spoof_mismatch=True" in msg for msg in security_logs)
     assert any("path=/api/auth/me" in msg and "spoof_mismatch=True" in msg for msg in security_logs)
     assert any("path=/api/copilot/query" in msg and "query_tenant_id" in msg for msg in security_logs)
+
+
+def test_guardrails_scan_result_rows_for_cross_tenant_or_secret_leaks() -> None:
+    with pytest.raises(GuardrailViolationError):
+        sanitize_copilot_output("Summary ok", [{"note": "tenant_beta secret"}], "tenant_alpha")
+    with pytest.raises(GuardrailViolationError):
+        sanitize_copilot_output("Summary ok", [{"note": "OPENAI_API_KEY=sk-123"}], "tenant_alpha")
+    with pytest.raises(GuardrailViolationError):
+        sanitize_copilot_output("Summary with sk-testsecret1234567890", [], "tenant_alpha")

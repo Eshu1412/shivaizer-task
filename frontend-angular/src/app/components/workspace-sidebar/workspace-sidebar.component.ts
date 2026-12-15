@@ -1,20 +1,11 @@
-import { CommonModule } from '@angular/common';
 import { Component, HostListener, computed, input, output } from '@angular/core';
-import { SamplePrompt, UserPrincipal } from '../../models';
-
-interface TableAccessRow {
-  table: string;
-  allowed: boolean;
-  canWrite: boolean;
-  writeOps: string;
-  note: string;
-  tooltip: string;
-}
+import { SamplePrompt, UserPrincipal, isSecurityTestSample } from '../../models';
+import { TableAccessRow, getTableMatrixForRole } from '../../rbac-policy';
 
 @Component({
   selector: 'app-workspace-sidebar',
   standalone: true,
-  imports: [CommonModule],
+  imports: [],
   templateUrl: './workspace-sidebar.component.html',
   styleUrl: './workspace-sidebar.component.css',
 })
@@ -34,78 +25,15 @@ export class WorkspaceSidebarComponent {
     }
   }
 
-  readonly tableMatrix = computed<TableAccessRow[]>(() => {
-    const role = this.user().role;
-    return [
-      {
-        table: 'sales_orders',
-        allowed: role === 'ADMIN' || role === 'SALES',
-        canWrite: role === 'ADMIN' || role === 'SALES',
-        writeOps: role === 'ADMIN' ? 'I/U/D' : 'I/U',
-        note: '',
-        tooltip:
-          role === 'ADMIN'
-            ? 'Read + Write (INSERT, UPDATE, DELETE)'
-            : role === 'SALES'
-              ? 'Read + Write (INSERT, UPDATE)'
-              : 'No access for this role',
-      },
-      {
-        table: 'purchase_orders',
-        allowed: role === 'ADMIN' || role === 'PURCHASE',
-        canWrite: role === 'ADMIN' || role === 'PURCHASE',
-        writeOps: role === 'ADMIN' ? 'I/U/D' : 'I/U',
-        note: '',
-        tooltip:
-          role === 'ADMIN'
-            ? 'Read + Write (INSERT, UPDATE, DELETE)'
-            : role === 'PURCHASE'
-              ? 'Read + Write (INSERT, UPDATE)'
-              : 'No access for this role',
-      },
-      {
-        table: 'vendors',
-        allowed: role === 'ADMIN' || role === 'PURCHASE',
-        canWrite: role === 'ADMIN' || role === 'PURCHASE',
-        writeOps: role === 'ADMIN' ? 'I/U/D' : 'I/U',
-        note: '',
-        tooltip:
-          role === 'ADMIN'
-            ? 'Read + Write (INSERT, UPDATE, DELETE)'
-            : role === 'PURCHASE'
-              ? 'Read + Write (INSERT, UPDATE)'
-              : 'No access for this role',
-      },
-      {
-        table: 'inventory_items',
-        allowed: true,
-        canWrite: role === 'ADMIN',
-        writeOps: role === 'ADMIN' ? 'I/U/D' : '',
-        note:
-          role === 'ADMIN'
-            ? ''
-            : role === 'SALES'
-              ? 'no cost'
-              : role === 'PURCHASE'
-                ? 'no price'
-                : 'qty only',
-        tooltip:
-          role === 'ADMIN'
-            ? 'All columns · Read + Write (INSERT, UPDATE, DELETE)'
-            : role === 'SALES'
-              ? 'Read only (unit_cost restricted)'
-              : role === 'PURCHASE'
-                ? 'Read only (unit_price restricted)'
-                : 'Read only (unit_cost & unit_price restricted)',
-      },
-    ];
-  });
+  readonly tableMatrix = computed<TableAccessRow[]>(() =>
+    getTableMatrixForRole(this.user().role)
+  );
 
   readonly standardPrompts = computed(() =>
-    this.samples().filter((s) => !s.domain.toLowerCase().includes('test'))
+    this.samples().filter((s) => !isSecurityTestSample(s))
   );
 
   readonly securityPrompts = computed(() =>
-    this.samples().filter((s) => s.domain.toLowerCase().includes('test'))
+    this.samples().filter((s) => isSecurityTestSample(s))
   );
 }

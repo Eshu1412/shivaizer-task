@@ -15,7 +15,7 @@ class LoginRequest(BaseModel):
     model_config = ConfigDict(extra="allow")
 
     username: str = Field(..., min_length=1, max_length=64)
-    password: str = Field(..., min_length=1, max_length=128)
+    password: str = Field(..., min_length=1, max_length=72)
 
 
 class UserPrincipal(BaseModel):

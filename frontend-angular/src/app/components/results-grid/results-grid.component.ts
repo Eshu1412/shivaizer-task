@@ -1,14 +1,18 @@
-import { CommonModule } from '@angular/common';
 import { Component, computed, input, model, output } from '@angular/core';
 import { FormsModule } from '@angular/forms';
-import { CopilotQueryResponse, SamplePrompt } from '../../models';
+import {
+  CopilotQueryResponse,
+  SamplePrompt,
+  formatCellText,
+  isSecurityTestSample,
+} from '../../models';
 
 const MONO_COLS = new Set(['sku', 'order_number', 'po_number', 'vendor_code', 'order_date', 'expected_date']);
 
 @Component({
   selector: 'app-results-grid',
   standalone: true,
-  imports: [CommonModule, FormsModule],
+  imports: [FormsModule],
   templateUrl: './results-grid.component.html',
   styleUrl: './results-grid.component.css',
 })
@@ -28,7 +32,7 @@ export class ResultsGridComponent {
   readonly runStarter = output<SamplePrompt>();
 
   readonly starterQueries = computed(() =>
-    this.samples().filter((s) => !s.domain.toLowerCase().includes('test')).slice(0, 3)
+    this.samples().filter((s) => !isSecurityTestSample(s)).slice(0, 3)
   );
 
   readonly filteredRows = computed(() => {
@@ -88,7 +92,6 @@ export class ResultsGridComponent {
   }
 
   cellText(row: Record<string, unknown>, col: string): string {
-    const val = row[col];
-    return val === null || val === undefined ? '—' : String(val);
+    return formatCellText(row, col);
   }
 }

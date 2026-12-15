@@ -123,14 +123,16 @@ def _seed_control(path: Path) -> None:
     with closing(sqlite3.connect(path)) as conn:
         conn.executescript(_CONTROL_DDL)
         conn.execute("PRAGMA foreign_keys = ON")
+        if conn.execute("SELECT 1 FROM tenants LIMIT 1").fetchone() is not None:
+            return
         with conn:
             conn.executemany(
-                "INSERT OR IGNORE INTO tenants (tenant_id, tenant_name, schema_name) VALUES (?, ?, ?)",
+                "INSERT INTO tenants (tenant_id, tenant_name, schema_name) VALUES (?, ?, ?)",
                 TENANT_SEED_ROWS,
             )
             conn.executemany(
                 """
-                INSERT OR IGNORE INTO users (username, password_hash, full_name, tenant_id, role, is_active)
+                INSERT INTO users (username, password_hash, full_name, tenant_id, role, is_active)
                 VALUES (?, ?, ?, ?, ?, ?)
                 """,
                 USER_SEED_ROWS,
@@ -147,10 +149,12 @@ def _seed_tenant(
     with closing(sqlite3.connect(path)) as conn:
         conn.executescript(_TENANT_DDL)
         conn.execute("PRAGMA foreign_keys = ON")
+        if conn.execute("SELECT 1 FROM vendors LIMIT 1").fetchone() is not None:
+            return
         with conn:
             conn.executemany(
                 """
-                INSERT OR IGNORE INTO vendors
+                INSERT INTO vendors
                 (id, vendor_code, vendor_name, contact_email, country, payment_terms, rating)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
@@ -158,7 +162,7 @@ def _seed_tenant(
             )
             conn.executemany(
                 """
-                INSERT OR IGNORE INTO inventory_items
+                INSERT INTO inventory_items
                 (id, sku, item_name, category, quantity_on_hand, reorder_level, unit_cost, unit_price, warehouse_location)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
@@ -166,7 +170,7 @@ def _seed_tenant(
             )
             conn.executemany(
                 """
-                INSERT OR IGNORE INTO sales_orders
+                INSERT INTO sales_orders
                 (id, order_number, customer_name, sku, quantity, unit_price, total_amount, status, order_date)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
@@ -174,7 +178,7 @@ def _seed_tenant(
             )
             conn.executemany(
                 """
-                INSERT OR IGNORE INTO purchase_orders
+                INSERT INTO purchase_orders
                 (id, po_number, vendor_id, sku, quantity, unit_cost, total_cost, status, expected_date)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,

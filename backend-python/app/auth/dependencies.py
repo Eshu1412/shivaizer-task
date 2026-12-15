@@ -71,8 +71,9 @@ def get_current_user(
     try:
         return decode_access_token(credentials.credentials, settings)
     except (jwt.PyJWTError, ValueError) as exc:
+        logger.warning("Rejected invalid Bearer token (%s)", type(exc).__name__)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=f"Invalid or expired token: {exc}",
+            detail="Invalid or expired token.",
             headers={"WWW-Authenticate": "Bearer"},
         ) from exc

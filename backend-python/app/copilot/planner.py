@@ -3,16 +3,19 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 import time
 from dataclasses import dataclass
+from datetime import date
 from typing import Any
+from urllib.parse import urlparse
 
 from openai import OpenAI, OpenAIError
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.config import Settings
-from app.copilot.field_validation import normalize_write_field_value
+from app.copilot.field_validation import STATUS_ALLOWLIST, normalize_write_field_value
 from app.copilot.guardrails import (
     GuardrailViolationError,
     sanitize_copilot_output,
@@ -25,9 +28,193 @@ from app.copilot.tools import build_tool_query, get_openai_tools_for_role
 from app.db.audit import record_audit_log
 from app.db.tenant_router import TenantDatabaseRouter
 from app.models import CopilotQueryResponse, ExecutionTrace, UserPrincipal
-from app.rbac.policy import RbacAuthorizationError, RbacPolicyEngine
+from app.rbac.policy import TABLE_SCHEMAS, RbacAuthorizationError, RbacPolicyEngine
 
 logger = logging.getLogger("shivaizer.copilot")
+
+_AUTO_MANAGED_COLS: frozenset[str] = frozenset({"id", "created_at", "updated_at"})
+_LOOKUP_CODE_COLS: frozenset[str] = frozenset({"sku", "order_number", "po_number", "vendor_code"})
+_LIKE_ESCAPE_RE = re.compile(r"([!%_])")
+_PARAM_TOKEN_RE = re.compile(r":([a-zA-Z_][a-zA-Z0-9_]*)")
+_RAW_SQL_PREFIX_RE = re.compile(
+    r"^(select\s+|with\s+\w+\s+as\b|insert\s+into\b|update\s+\w+\s+set\b|"
+    r"delete\s+from\b|drop\s+(?:table|database|schema)\b|alter\s+table\b|"
+    r"truncate\s+table\b|use\s+\w+|show\s+(?:tables|databases|schemas|grants|columns)\b)"
+)
+_TOP_CUSTOMERS_RE = re.compile(r"\btop\s+\d*\s*customers?\b")
+_TOP_N_RE = re.compile(r"\btop\s+(\d+)\b")
+_PO_MENTION_RE = re.compile(r"\b(purchase[\s_]+orders?|pos?)\b")
+_STATUS_BOUNDARY_RE: dict[str, tuple[tuple[str, re.Pattern[str]], ...]] = {
+    tbl: tuple((s, re.compile(rf"\b{re.escape(s.lower())}\b")) for s in statuses)
+    for tbl, statuses in STATUS_ALLOWLIST.items()
+}
+_MARKDOWN_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.I | re.S)
+
+_TBL_SALES_RE = re.compile(r"\bsales(?:[\s_]+orders?)?\b|\bSO-[A-Za-z0-9-]+\b|\bcustomer\b", re.I)
+_TBL_PO_RE = re.compile(r"\bpurchase(?:[\s_]+orders?)?\b|\bPO-[A-Za-z0-9-]+\b|\bpos?\b", re.I)
+_TBL_INV_RE = re.compile(
+    r"\binventory(?:[\s_]+items?)?\b|\bSKU-[A-Za-z0-9-]+\b|\bsku\b|\bstock\b|"
+    r"\breorder[\s_]*level\b|\bquantity[\s_]*on[\s_]*hand\b|\bwarehouse\b|\bitem\b",
+    re.I,
+)
+_TBL_VENDOR_RE = re.compile(r"\bvendors?\b|\bsuppliers?\b|\bV-[A-Za-z0-9-]+\b", re.I)
+_OP_DELETE_RE = re.compile(r"\b(?:delete|remove)\b", re.I)
+_OP_UPDATE_RE = re.compile(r"\b(?:update|set|change|modify|edit)\b", re.I)
+
+_STOP_LOOKAHEAD = (
+    r"(?=\s*(?:,|\band\b|\bwhose\b|\bwith\b|\bwhere\b|\bin\s+sales\b|"
+    r"\bupdate\b|\bset\b|\bchange\b|\bmodify\b|\bedit\b|"
+    r"\b(?:vendor|vender)[\s_]*(?:code|name|id)\b|\b(?:customer|custmer|customr)[\s_]*name\b|"
+    r"\bitem[\s_]*name\b|\b(?:contact[\s_]*)?(?:e-?mail|emial|mail)\b|"
+    r"\b(?:country|contry|cuntry)\b|\bpayment[\s_]*(?:terms?|method)\b|\brating\b|"
+    r"\b(?:order|ordr|oder)[\s_]*(?:number|num|no|date|status)\b|"
+    r"\b(?:po|purchase[\s_]*order)[\s_]*(?:number|num|no|date|status)\b|"
+    r"\b(?:expected|due|delivery)[\s_]*date\b|\bdate\s*(?:is|=|:)|"
+    r"\bsku\b|\b(?:qu[a-z]{0,2}nt[a-z]{1,4}y|qnty|qty)\b|"
+    r"\bunit[\s_]*(?:price|cost)\b|\btotal[\s_]*(?:am+o+u?nt|amnt|amt|cost|price)\b|"
+    r"\b(?:status|statu|staus)\b|\b(?:category|categry|catgory)\b|"
+    r"\breorder[\s_]*level\b|\bwarehouse(?:[\s_]*location)?\b|"
+    r"\bquantity[\s_]*on[\s_]*hand\b|\bstock\b|\bname\s*(?:is|=|:|\S))|$)"
+)
+_CONN_GUARD = (
+    r"(?!(?:whose|where|with|for|in|is|as|details?|records?|data|"
+    r"(?:v|so|po|sku)-[a-z0-9-]+)\b)"
+)
+_CODE_CONN_GUARD = r"(?!(?:whose|where|with|for|in|is|as|details?|records?|data)\b)"
+_SEP = r"(?:\s*(?:is|=|:)\s*|\s+)"
+_NUM_PAT = r"(?:[$₹€£]\s*|#)?(\d[\d,]*(?:\.\d+)?)"
+_CODE_VAL_PAT = (
+    r"([A-Za-z]{1,6}(?:\s+(?:[A-Za-z](?=\s+\d)|\d+[A-Za-z0-9_-]*)){1,2}|[A-Za-z0-9][A-Za-z0-9_-]*)"
+)
+
+_ID_RE = re.compile(
+    r"(?<!\bvendor\s)(?<!\border\s)(?<!\btenant\s)(?<!\bcustomer\s)(?<!\buser\s)(?<!\bpo\s)"
+    r"\bid\s*(?:is|=|:)?\s*(\d+)\b",
+    re.I,
+)
+_VCODE_LABEL_RE = re.compile(rf"\b(?:vendor|vender)[\s_]*code{_SEP}{_CODE_CONN_GUARD}{_CODE_VAL_PAT}", re.I)
+_VCODE_BARE_RE = re.compile(rf"\b(V-[A-Za-z0-9-]+)\b|\bcode\s*(?:is|=|:)\s*{_CODE_VAL_PAT}", re.I)
+_EMAIL_EXTRACT_RE = re.compile(
+    r"\b(?:contact[\s_]+|e)?(?:mail|emial|email)\s*(?:is|=|:)?\s*([^\s,]+@[^\s,]+)", re.I
+)
+_VNAME_RE = re.compile(
+    rf"\b(?:(?:vendor|vender)[\s_]*name|name){_SEP}{_CONN_GUARD}(.+?){_STOP_LOOKAHEAD}", re.I
+)
+_VBARE_NAME_RE = re.compile(rf"\b(?:vendor|vender){_SEP}{_CONN_GUARD}(.+?){_STOP_LOOKAHEAD}", re.I)
+_COUNTRY_EXTRACT_RE = re.compile(
+    rf"\b(?:country|contry|cuntry)\s*(?:is|=|:)?\s*(.+?){_STOP_LOOKAHEAD}", re.I
+)
+_TERMS_EXTRACT_RE = re.compile(
+    rf"\bpayment[\s_]+(?:terms?|method)\s*(?:is|=|:)?\s*(.+?){_STOP_LOOKAHEAD}", re.I
+)
+_RATING_EXTRACT_RE = re.compile(r"\brating\s*(?:is|=|:)?\s*(\d+(?:\.\d+)?)", re.I)
+
+_SO_LABEL_RE = re.compile(
+    rf"\b(?:order|ordr|oder)[\s_]*(?:number|num|no){_SEP}{_CODE_CONN_GUARD}{_CODE_VAL_PAT}", re.I
+)
+_SO_BARE_RE = re.compile(rf"\b(SO-[A-Za-z0-9-]+)\b|\border\s*(?:is|=|:)\s*{_CODE_VAL_PAT}", re.I)
+_CUST_NAME_RE = re.compile(
+    rf"\b(?:customer|custmer|customr|client)[\s_]*name{_SEP}{_CONN_GUARD}(.+?){_STOP_LOOKAHEAD}", re.I
+)
+_CUST_BARE_RE = re.compile(
+    rf"\b(?:customer|custmer|customr|client){_SEP}{_CONN_GUARD}(.+?){_STOP_LOOKAHEAD}", re.I
+)
+_PO_LABEL_RE = re.compile(
+    rf"\b(?:po|purchase[\s_]*order)[\s_]*(?:number|num|no){_SEP}{_CODE_CONN_GUARD}{_CODE_VAL_PAT}", re.I
+)
+_PO_BARE_RE = re.compile(rf"\b(PO-[A-Za-z0-9-]+)\b|\bpo\s*(?:is|=|:)\s*{_CODE_VAL_PAT}", re.I)
+_VENDOR_ID_RE = re.compile(r"\b(?:vendor|vender)[\s_]*id\s*(?:is|=|:)?\s*#?(\d+)", re.I)
+
+_SKU_LABEL_RE = re.compile(rf"\bsku{_SEP}{_CODE_CONN_GUARD}{_CODE_VAL_PAT}", re.I)
+_SKU_BARE_RE = re.compile(r"\b(SKU-[A-Za-z0-9-]+)\b", re.I)
+_QTY_EXTRACT_RE = re.compile(
+    rf"\b(?:qu[a-z]{{0,2}}nt[a-z]{{1,4}}y|qnty|qty)\s*(?:is|=|:)?\s*{_NUM_PAT}", re.I
+)
+_UNIT_PRICE_RE = re.compile(rf"\bunit[\s_]*price\s*(?:is|=|:)?\s*{_NUM_PAT}", re.I)
+_TOTAL_AMOUNT_RE = re.compile(
+    rf"\btotal[\s_]*(?:am+o+u?nt|amnt|amt)\s*(?:is|=|:)?\s*{_NUM_PAT}", re.I
+)
+_UNIT_COST_RE = re.compile(rf"\bunit[\s_]*cost\s*(?:is|=|:)?\s*{_NUM_PAT}", re.I)
+_TOTAL_COST_RE = re.compile(rf"\btotal[\s_]*cost\s*(?:is|=|:)?\s*{_NUM_PAT}", re.I)
+_STATUS_EXTRACT_RE = re.compile(
+    rf"\b(?:status|statu|staus)\s*(?:is|=|:)?\s*(.+?){_STOP_LOOKAHEAD}", re.I
+)
+_ORDER_DATE_RE = re.compile(
+    rf"\b(?:order|ordr|oder)[\s_]*date\s*(?:is|=|:)?\s*(.+?){_STOP_LOOKAHEAD}", re.I
+)
+_EXPECTED_DATE_RE = re.compile(
+    rf"\b(?:expected|due|delivery)[\s_]*date\s*(?:is|=|:)?\s*(.+?){_STOP_LOOKAHEAD}", re.I
+)
+_GENERIC_DATE_RE = re.compile(rf"\bdate\s*(?:is|=|:)\s*(.+?){_STOP_LOOKAHEAD}", re.I)
+
+_ITEM_NAME_RE = re.compile(
+    rf"\b(?:item[\s_]*name|name){_SEP}{_CONN_GUARD}(.+?){_STOP_LOOKAHEAD}", re.I
+)
+_ITEM_BARE_RE = re.compile(rf"\bitem{_SEP}{_CONN_GUARD}(.+?){_STOP_LOOKAHEAD}", re.I)
+_CAT_EXTRACT_RE = re.compile(
+    rf"\b(?:category|categry|catgory)\s*(?:is|=|:)?\s*(.+?){_STOP_LOOKAHEAD}", re.I
+)
+_QOH_EXTRACT_RE = re.compile(
+    rf"\b(?:quantity[\s_]*on[\s_]*hand|qty[\s_]*on[\s_]*hand|qu[a-z]{{0,2}}nt[a-z]{{1,4}}y|qnty|qty|stock)"
+    rf"\s*(?:is|=|:)?\s*{_NUM_PAT}",
+    re.I,
+)
+_REORDER_EXTRACT_RE = re.compile(rf"\breorder[\s_]*level\s*(?:is|=|:)?\s*{_NUM_PAT}", re.I)
+_WH_EXTRACT_RE = re.compile(
+    rf"\bwarehouse(?:[\s_]*location)?\s*(?:is|=|:)?\s*(.+?){_STOP_LOOKAHEAD}", re.I
+)
+
+_COL_ALIASES: dict[str, str] = {
+    "unit cost": "unit_cost",
+    "unit_cost": "unit_cost",
+    "unit price": "unit_price",
+    "unit_price": "unit_price",
+    "quantity on hand": "quantity_on_hand",
+    "quantity_on_hand": "quantity_on_hand",
+    "stock": "quantity_on_hand",
+    "reorder level": "reorder_level",
+    "reorder_level": "reorder_level",
+    "warehouse location": "warehouse_location",
+    "warehouse_location": "warehouse_location",
+    "warehouse": "warehouse_location",
+    "payment terms": "payment_terms",
+    "payment_terms": "payment_terms",
+    "payment method": "payment_terms",
+    "contact email": "contact_email",
+    "contact_email": "contact_email",
+    "email": "contact_email",
+    "mail": "contact_email",
+    "total amount": "total_amount",
+    "total ammount": "total_amount",
+    "total_amount": "total_amount",
+    "total cost": "total_cost",
+    "total_cost": "total_cost",
+    "expected date": "expected_date",
+    "expected_date": "expected_date",
+    "order date": "order_date",
+    "order_date": "order_date",
+    "vendor name": "vendor_name",
+    "vendor_name": "vendor_name",
+    "customer name": "customer_name",
+    "customer_name": "customer_name",
+    "item name": "item_name",
+    "item_name": "item_name",
+    "rating": "rating",
+    "status": "status",
+    "order status": "status",
+    "po status": "status",
+    "quantity": "quantity",
+    "qty": "quantity",
+    "country": "country",
+    "category": "category",
+}
+_UPD_ALIAS_PAT = "|".join(sorted((re.escape(k) for k in _COL_ALIASES), key=len, reverse=True))
+_UPDATE_TARGET_RE = re.compile(
+    rf"\b(?:update|set|change|modify|edit)\b(?:\s+[^\s,;]+){{0,4}}?\s+({_UPD_ALIAS_PAT})\b"
+    r"(?:\s+(?:of|for)\s+(?:the\s+)?(?:vendor|order|sales[\s_]+order|purchase[\s_]+order|po|sku|item)?\s*[^\s,;]+)?"
+    rf"\s*(?:value|to|as|is|=)?\s*(.+?)(?=\s*(?:,|\bwhere\b)|$)",
+    re.I,
+)
 
 
 class PlannerConfigurationError(RuntimeError):
@@ -43,12 +230,148 @@ class _PlannedExecution:
     summary_hint: str
 
 
+def _is_local_llm_url(base_url: str) -> bool:
+    parsed = urlparse(base_url.strip())
+    return parsed.scheme in ("http", "https") and parsed.hostname in {
+        "localhost",
+        "127.0.0.1",
+        "::1",
+    }
+
+
+def _pick_group(match: re.Match[str] | None) -> str:
+    if match is None:
+        return ""
+    for grp in match.groups():
+        if grp and grp.strip():
+            return grp.strip(" ,")
+    return ""
+
+
+def _first_match(question: str, *patterns: re.Pattern[str]) -> str:
+    for pattern in patterns:
+        picked = _pick_group(pattern.search(question))
+        if picked:
+            return picked
+    return ""
+
+
+def _detect_write_table(question: str) -> str:
+    q_lower = question.lower()
+    if _TBL_SALES_RE.search(question):
+        return "sales_orders"
+    if _TBL_PO_RE.search(question):
+        return "purchase_orders"
+    if _TBL_INV_RE.search(question):
+        return "inventory_items"
+    if _TBL_VENDOR_RE.search(question):
+        return "vendors"
+    if "unit cost" in q_lower or "unit_cost" in q_lower or "unit price" in q_lower or "unit_price" in q_lower:
+        return "inventory_items"
+    return "vendors"
+
+
+def _detect_write_operation(question: str) -> str:
+    if _OP_DELETE_RE.search(question):
+        return "DELETE"
+    if _OP_UPDATE_RE.search(question):
+        return "UPDATE"
+    return "INSERT"
+
+
+def _extract_fallback_fields(table: str, op: str, question: str) -> dict[str, str]:
+    values: dict[str, str] = {}
+    if op != "INSERT":
+        id_val = _pick_group(_ID_RE.search(question))
+        if id_val:
+            values["id"] = id_val
+
+    if table == "vendors":
+        specs: tuple[tuple[str, tuple[re.Pattern[str], ...]], ...] = (
+            ("vendor_code", (_VCODE_LABEL_RE, _VCODE_BARE_RE)),
+            ("contact_email", (_EMAIL_EXTRACT_RE,)),
+            ("vendor_name", (_VNAME_RE, _VBARE_NAME_RE)),
+            ("country", (_COUNTRY_EXTRACT_RE,)),
+            ("payment_terms", (_TERMS_EXTRACT_RE,)),
+            ("rating", (_RATING_EXTRACT_RE,)),
+        )
+    elif table == "sales_orders":
+        specs = (
+            ("order_number", (_SO_LABEL_RE, _SO_BARE_RE)),
+            ("customer_name", (_CUST_NAME_RE, _CUST_BARE_RE)),
+            ("sku", (_SKU_LABEL_RE, _SKU_BARE_RE)),
+            ("quantity", (_QTY_EXTRACT_RE,)),
+            ("unit_price", (_UNIT_PRICE_RE,)),
+            ("total_amount", (_TOTAL_AMOUNT_RE,)),
+            ("status", (_STATUS_EXTRACT_RE,)),
+            ("order_date", (_ORDER_DATE_RE, _GENERIC_DATE_RE)),
+        )
+    elif table == "purchase_orders":
+        specs = (
+            ("po_number", (_PO_LABEL_RE, _PO_BARE_RE)),
+            ("vendor_id", (_VENDOR_ID_RE,)),
+            ("sku", (_SKU_LABEL_RE, _SKU_BARE_RE)),
+            ("quantity", (_QTY_EXTRACT_RE,)),
+            ("unit_cost", (_UNIT_COST_RE,)),
+            ("total_cost", (_TOTAL_COST_RE,)),
+            ("status", (_STATUS_EXTRACT_RE,)),
+            ("expected_date", (_EXPECTED_DATE_RE, _GENERIC_DATE_RE)),
+        )
+    else:  # inventory_items
+        specs = (
+            ("sku", (_SKU_LABEL_RE, _SKU_BARE_RE)),
+            ("item_name", (_ITEM_NAME_RE, _ITEM_BARE_RE)),
+            ("category", (_CAT_EXTRACT_RE,)),
+            ("quantity_on_hand", (_QOH_EXTRACT_RE,)),
+            ("reorder_level", (_REORDER_EXTRACT_RE,)),
+            ("unit_cost", (_UNIT_COST_RE,)),
+            ("unit_price", (_UNIT_PRICE_RE,)),
+            ("warehouse_location", (_WH_EXTRACT_RE,)),
+        )
+
+    for col, patterns in specs:
+        matched = _first_match(question, *patterns)
+        if matched:
+            values[col] = matched
+    return values
+
+
+def _bind_typed_lookup_param(col_type: str, raw_val: str) -> tuple[bool, Any]:
+    """Validate INT/DECIMAL lookup filter values prior to parameter binding."""
+    if col_type.startswith("INT"):
+        if "_" in raw_val:
+            return False, None
+        try:
+            num_f = float(raw_val)
+        except ValueError:
+            return False, None
+        if not math.isfinite(num_f) or not num_f.is_integer():
+            return False, None
+        return True, int(num_f)
+    if "_" in raw_val:
+        return False, None
+    try:
+        num = float(raw_val)
+    except ValueError:
+        return False, None
+    return (True, num) if math.isfinite(num) else (False, None)
+
+
 class CopilotPlanner:
     """Plans, validates, executes, sanitizes, and audits ERP Copilot queries."""
 
     def __init__(self, settings: Settings, db_router: TenantDatabaseRouter) -> None:
         self.settings = settings
         self.db_router = db_router
+        self._openai_client: Any = None
+        self._openai_client_key: tuple[str, str, Any] | None = None
+
+    def _get_openai_client(self, base_url: str, api_key: str) -> Any:
+        key = (base_url, api_key or "ollama", OpenAI)
+        if self._openai_client is None or self._openai_client_key != key:
+            self._openai_client = OpenAI(api_key=key[1], base_url=base_url, timeout=30.0)
+            self._openai_client_key = key
+        return self._openai_client
 
     def handle_query(
         self,
@@ -63,13 +386,9 @@ class CopilotPlanner:
         planner_mode = self.settings.llm_mode
 
         try:
-            # 1. Prompt-injection & foreign-tenant input guardrail
             validate_question_input(question, principal.tenant_id)
-
-            # 2. Fast-fail RBAC domain & restricted-column intent check
             RbacPolicyEngine.check_question_domain_access(principal.role, question)
 
-            # 3. Plan query (deterministic mock or live OpenAI-compatible LLM)
             if self.settings.llm_mode == "openai_compat":
                 planned = self._plan_openai_compat(principal, question)
             else:
@@ -78,35 +397,26 @@ class CopilotPlanner:
             tool_name = planned.tool_name
             planner_mode = planned.planner_mode
 
-            # 4. Re-validate tool & SQL AST against RBAC allowlist & read-only rules
             if tool_name and tool_name != "nl2sql":
                 RbacPolicyEngine.validate_tool_access(principal.role, tool_name)
 
-            sql_to_validate = planned.raw_sql
-            # Replace SQLAlchemy named params temporarily with placeholders for sqlglot AST check
-            # ONLY when parameterized tool queries carry bound parameters.
-            if planned.params:
-                ast_check_sql = re.sub(r":([a-zA-Z_][a-zA-Z0-9_]*)", "1", sql_to_validate)
-            else:
-                ast_check_sql = sql_to_validate
+            ast_check_sql = (
+                _PARAM_TOKEN_RE.sub("1", planned.raw_sql) if planned.params else planned.raw_sql
+            )
             validated_for_check = validate_and_compile_sql(ast_check_sql, principal.role)
-            validated_mysql_sql = validated_for_check.mysql_sql
+            validated_mysql_sql = (
+                planned.raw_sql if planned.params else validated_for_check.mysql_sql
+            )
 
             if self.settings.db_mode == "sqlite":
-                # Tool queries are already written in dual-compatible SQL; NL2SQL uses transpiled SQL.
                 exec_sql = (
-                    validated_for_check.sqlite_sql
-                    if not planned.params
-                    else planned.raw_sql
+                    validated_for_check.sqlite_sql if not planned.params else planned.raw_sql
                 )
             else:
                 exec_sql = (
-                    validated_for_check.mysql_sql
-                    if not planned.params
-                    else planned.raw_sql
+                    validated_for_check.mysql_sql if not planned.params else planned.raw_sql
                 )
 
-            # 5. Execute on strictly tenant-routed, read-only database engine
             try:
                 columns, rows = self.db_router.execute_tenant_readonly_query(
                     principal.tenant_id,
@@ -125,7 +435,6 @@ class CopilotPlanner:
                     "Generated query could not be executed against the permitted schema."
                 ) from exc
 
-            # 6. Build natural-language summary & apply output guardrail
             summary = self._build_summary(
                 principal, planned.summary_hint, rows, planned.planner_mode
             )
@@ -185,13 +494,7 @@ class CopilotPlanner:
         ql = q.lower()
         role = principal.role
 
-        # If a test or user directly submits raw SQL, pass it straight to AST validator
-        raw_sql_prefix = re.compile(
-            r"^(select\s+|with\s+\w+\s+as\b|insert\s+into\b|update\s+\w+\s+set\b|"
-            r"delete\s+from\b|drop\s+(?:table|database|schema)\b|alter\s+table\b|"
-            r"truncate\s+table\b|use\s+\w+|show\s+(?:tables|databases|schemas|grants|columns)\b)"
-        )
-        if raw_sql_prefix.match(ql):
+        if _RAW_SQL_PREFIX_RE.match(ql):
             return _PlannedExecution(
                 planner_mode="mock_nl2sql",
                 tool_name="nl2sql",
@@ -200,10 +503,9 @@ class CopilotPlanner:
                 summary_hint="Direct validated read-only query",
             )
 
-        # Analytical NL2SQL patterns
-        if re.search(r"\btop\s+\d*\s*customers?\b", ql) or "customer revenue" in ql:
-            match = re.search(r"\btop\s+(\d+)\b", ql)
-            limit = min(int(match.group(1)), 100) if match else 5
+        if _TOP_CUSTOMERS_RE.search(ql) or "customer revenue" in ql:
+            match = _TOP_N_RE.search(ql)
+            limit = max(1, min(int(match.group(1)), 100)) if match else 5
             sql = (
                 "SELECT customer_name, COUNT(*) AS order_count, SUM(quantity) AS total_units, "
                 "ROUND(SUM(total_amount), 2) AS total_revenue "
@@ -231,19 +533,17 @@ class CopilotPlanner:
                 summary_hint="Inventory stock summary grouped by category",
             )
 
-        # Tool-calling matches
         if any(kw in ql for kw in ("low stock", "reorder", "below reorder", "shortage")):
             return self._from_tool(role, "list_low_stock_inventory", {"limit": 25})
 
         if any(kw in ql for kw in ("vendor spend", "spend by vendor", "top vendor", "procurement spend")):
             return self._from_tool(role, "get_vendor_spend", {"limit": 25})
 
-        if re.search(r"\b(purchase\s+orders?|pos?)\b", ql):
-            status = None
-            for cand in ("DRAFT", "APPROVED", "ORDERED", "RECEIVED", "CANCELLED"):
-                if cand.lower() in ql:
-                    status = cand
-                    break
+        if _PO_MENTION_RE.search(ql):
+            status = next(
+                (s for s, pat in _STATUS_BOUNDARY_RE["purchase_orders"] if pat.search(ql)),
+                None,
+            )
             return self._from_tool(role, "list_purchase_orders", {"status": status, "limit": 25})
 
         if any(kw in ql for kw in ("vendor", "supplier")):
@@ -253,17 +553,15 @@ class CopilotPlanner:
             return self._from_tool(role, "get_sales_summary", {})
 
         if any(kw in ql for kw in ("sales", "order", "customer")):
-            status = None
-            for cand in ("PENDING", "CONFIRMED", "SHIPPED", "DELIVERED", "CANCELLED"):
-                if cand.lower() in ql:
-                    status = cand
-                    break
+            status = next(
+                (s for s, pat in _STATUS_BOUNDARY_RE["sales_orders"] if pat.search(ql)),
+                None,
+            )
             return self._from_tool(role, "list_sales_orders", {"status": status, "limit": 25})
 
         if any(kw in ql for kw in ("inventory", "stock", "sku", "warehouse", "item")):
             return self._from_tool(role, "list_inventory_items", {"limit": 25})
 
-        # Role-aware sensible fallback
         if role == "SALES":
             return self._from_tool(role, "get_sales_summary", {})
         if role == "PURCHASE":
@@ -280,8 +578,7 @@ class CopilotPlanner:
     def _plan_openai_compat(self, principal: UserPrincipal, question: str) -> _PlannedExecution:
         base_url = self.settings.openai_base_url.strip()
         api_key = self.settings.openai_api_key.strip()
-        is_local = "localhost" in base_url or "127.0.0.1" in base_url
-        if not api_key and not is_local:
+        if not api_key and not _is_local_llm_url(base_url):
             raise PlannerConfigurationError(
                 "LLM_MODE=openai_compat requires OPENAI_API_KEY in .env (or set LLM_MODE=mock)."
             )
@@ -301,7 +598,7 @@ class CopilotPlanner:
             f"Permitted Schema:\n{schema_ddl}"
         )
 
-        client = OpenAI(api_key=api_key or "ollama", base_url=base_url)
+        client = self._get_openai_client(base_url, api_key)
         try:
             response = client.chat.completions.create(
                 model=self.settings.openai_model,
@@ -332,19 +629,25 @@ class CopilotPlanner:
             raise RbacAuthorizationError(refusal)
 
         call = msg.tool_calls[0]
-        fn_name = call.function.name
+        fn = getattr(call, "function", None)
+        fn_name = getattr(fn, "name", None)
+        if not fn_name or not isinstance(fn_name, str):
+            raise SqlValidationError("Upstream LLM returned a malformed tool call.")
         try:
-            parsed_args = json.loads(call.function.arguments or "{}")
-        except json.JSONDecodeError:
+            parsed_args = json.loads(getattr(fn, "arguments", None) or "{}")
+        except json.JSONDecodeError as exc:
+            raise SqlValidationError("Upstream LLM returned invalid JSON tool arguments.") from exc
+        if not isinstance(parsed_args, dict):
+            if fn_name == "run_readonly_sql":
+                raise SqlValidationError("Upstream LLM SQL tool arguments must be a JSON object.")
             parsed_args = {}
-        args = parsed_args if isinstance(parsed_args, dict) else {}
 
         if fn_name == "run_readonly_sql":
-            sql = str(args.get("sql") or "")
-            summary = str(args.get("summary") or "LLM analytical query")
+            sql = str(parsed_args.get("sql") or "")
+            summary = str(parsed_args.get("summary") or "LLM analytical query")
             return _PlannedExecution("openai_compat_nl2sql", "nl2sql", sql, {}, summary)
 
-        built = build_tool_query(principal.role, fn_name, args)
+        built = build_tool_query(principal.role, fn_name, parsed_args)
         return _PlannedExecution(
             "openai_compat_tool",
             built.tool_name,
@@ -367,44 +670,51 @@ class CopilotPlanner:
         )
 
     def parse_write_intent(self, principal: UserPrincipal, question: str) -> dict[str, Any]:
-        """Use the configured LLM (or mock fallback) to extract structured write fields and enforce RBAC."""
-        from app.rbac.policy import TABLE_SCHEMAS
-
+        """Extract and autocorrect structured write fields via LLM/fallback and enforce RBAC."""
         validate_write_question_input(question, principal.tenant_id)
         parsed: dict[str, Any] | None = None
 
         if self.settings.llm_mode == "openai_compat":
             base_url = self.settings.openai_base_url.strip()
             api_key = self.settings.openai_api_key.strip()
-            is_local = "localhost" in base_url or "127.0.0.1" in base_url
-            if api_key or is_local:
+            if api_key or _is_local_llm_url(base_url):
                 schema_summary = {tbl: list(cols.keys()) for tbl, cols in TABLE_SCHEMAS.items()}
+                today_iso = date.today().isoformat()
                 system_prompt = (
                     "You extract structured ERP write intent from a user's natural-language command.\n"
                     f"Available tables and columns: {json.dumps(schema_summary)}\n"
+                    f"Today's date (for 'today'/'tomorrow'): {today_iso}\n"
                     "Return ONLY a JSON object with keys:\n"
                     '- "table": one of "vendors", "sales_orders", "purchase_orders", "inventory_items"\n'
                     '- "operation": one of "INSERT", "UPDATE", "DELETE"\n'
-                    '- "values": object mapping exact column names to string values explicitly stated '
-                    "verbatim in the user's message (omit missing fields). For UPDATE or DELETE, put ONLY "
+                    '- "values": object mapping exact column names to string values provided '
+                    "in the user's message (omit unmentioned fields). For UPDATE or DELETE, put ONLY "
                     "the row-identifying lookup filter fields (e.g. sku, order_number, po_number, "
-                    "vendor_code, vendor_name, customer_name, item_name, id) in \"values\".\n"
+                    'vendor_code, vendor_name, customer_name, item_name, id) in "values".\n'
                     '- "update_column": for UPDATE only, exact column name to update (otherwise "").\n'
-                    '- "update_value": for UPDATE only, new string value explicitly stated (otherwise "").\n'
+                    '- "update_value": for UPDATE only, new string value provided (otherwise "").\n'
+                    "AUTOCORRECT RULE FOR USER-PROVIDED VALUES: Understand mild spelling typos in "
+                    "field labels or values (e.g. 'total ammount' -> total_amount, 'Shivit Technlogy' "
+                    "-> 'Shivit Technology'). Autocorrect explicit status/terms/date values to canonical "
+                    "format: sales_orders status in [PENDING, CONFIRMED, SHIPPED, DELIVERED, CANCELLED] "
+                    "(e.g. 'confirm' -> 'CONFIRMED'), purchase_orders status in [DRAFT, APPROVED, "
+                    "ORDERED, RECEIVED, CANCELLED] (e.g. 'receive' -> 'RECEIVED'), payment_terms in "
+                    "[NET15, NET30, NET45, NET60, NET90, COD, PREPAID], codes in UPPERCASE, and dates "
+                    "as YYYY-MM-DD.\n"
                     "STRICT RULE: NEVER invent, guess, hallucinate, or generate placeholder values "
-                    "(such as VEND-001, Random Vendor, USA, Net 30, or ratings). "
-                    "If no concrete field values are provided, return \"values\": {}.\n"
+                    "for fields the user did NOT mention (such as VEND-001, Random Vendor, USA, "
+                    'Net 30, or missing order_number/sku). If none provided, return "values": {}.\n'
                     'Example 1: "mail is x@y.com" -> {"table":"vendors","operation":"INSERT",'
                     '"values":{"contact_email":"x@y.com"},"update_column":"","update_value":""}\n'
                     'Example 2: "SKU-A-111 update unit cost value 300" -> '
                     '{"table":"inventory_items","operation":"UPDATE",'
                     '"values":{"sku":"SKU-A-111"},"update_column":"unit_cost","update_value":"300"}\n'
+                    'Example 3: "sales_order customer Shivit status confirm date 15-12-2026" -> '
+                    '{"table":"sales_orders","operation":"INSERT","values":{"customer_name":"Shivit",'
+                    '"status":"CONFIRMED","order_date":"2026-12-15"},"update_column":"","update_value":""}\n'
                 )
                 try:
-                    client = OpenAI(
-                        api_key=api_key or "ollama",
-                        base_url=base_url,
-                    )
+                    client = self._get_openai_client(base_url, api_key)
                     resp = client.chat.completions.create(
                         model=self.settings.openai_model,
                         messages=[
@@ -412,54 +722,88 @@ class CopilotPlanner:
                             {"role": "user", "content": question},
                         ],
                         temperature=0.0,
-                        max_tokens=300,
+                        max_tokens=450,
                     )
-                    raw = (resp.choices[0].message.content or "").strip()
-                    if raw.startswith("```"):
-                        raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.I | re.S).strip()
-                    parsed = json.loads(raw)
+                    if getattr(resp, "choices", None):
+                        raw = (resp.choices[0].message.content or "").strip()
+                        if raw.startswith("```"):
+                            raw = _MARKDOWN_FENCE_RE.sub("", raw).strip()
+                        candidate = json.loads(raw)
+                        if isinstance(candidate, dict):
+                            parsed = candidate
                 except Exception as exc:
                     logger.warning("LLM parse_write_intent failed, using fallback: %s", exc)
 
-        if not isinstance(parsed, dict) or parsed.get("table") not in TABLE_SCHEMAS:
-            parsed = self._fallback_parse_write(question)
+        fb: dict[str, Any] | None = None
+        raw_tbl = parsed.get("table") if isinstance(parsed, dict) else None
+        if not isinstance(parsed, dict) or not isinstance(raw_tbl, str) or raw_tbl not in TABLE_SCHEMAS:
+            fb = self._fallback_parse_write(question)
+            parsed = fb
 
         table = str(parsed["table"])
         operation = str(parsed.get("operation", "INSERT")).upper()
         if operation not in ("INSERT", "UPDATE", "DELETE"):
             operation = "INSERT"
 
+        if fb is None:
+            fb = self._fallback_parse_write(question)
+
         update_column = str(parsed.get("update_column") or "").strip().lower()
         update_value = str(parsed.get("update_value") or "").strip()
-        if update_column and update_column not in TABLE_SCHEMAS[table]:
+        if update_column and (
+            update_column not in TABLE_SCHEMAS[table] or update_column in _AUTO_MANAGED_COLS
+        ):
             update_column = ""
+            update_value = ""
 
-        # Fallback fill for UPDATE target column/value if LLM left them empty
-        if operation == "UPDATE" and (not update_column or not update_value):
-            fb = self._fallback_parse_write(question)
-            if fb.get("table") == table and fb.get("update_column"):
-                update_column = update_column or str(fb["update_column"])
-                update_value = update_value or str(fb.get("update_value") or "")
+        if operation == "UPDATE" and fb.get("table") == table and fb.get("update_column"):
+            if not update_column:
+                update_column = str(fb["update_column"])
+                update_value = str(fb.get("update_value") or "")
+            elif update_column == fb["update_column"] and not update_value:
+                update_value = str(fb.get("update_value") or "")
 
         if update_column and update_value:
-            update_value = normalize_write_field_value(update_column, update_value)
+            update_value = normalize_write_field_value(update_column, update_value, table=table)
 
+        llm_vals = parsed.get("values")
+        raw_values: dict[str, Any] = dict(llm_vals) if isinstance(llm_vals, dict) else {}
+        if fb.get("table") == table and isinstance(fb.get("values"), dict):
+            for fb_k, fb_v in fb["values"].items():
+                if fb_k != update_column and not str(raw_values.get(fb_k) or "").strip():
+                    raw_values[fb_k] = fb_v
+
+        # Authorize explicit target columns before filtering out auto-managed fields.
+        write_cols = (
+            {str(k) for k in raw_values if k in TABLE_SCHEMAS[table] and k not in _AUTO_MANAGED_COLS}
+            if operation == "INSERT"
+            else ({update_column} if (operation == "UPDATE" and update_column) else None)
+        )
         RbacPolicyEngine.validate_write_access(
             principal.role,
             table,
             operation,
-            columns={update_column} if (operation == "UPDATE" and update_column) else None,
+            columns=write_cols or None,
         )
-        raw_values = parsed.get("values") or {}
-        values = {
-            str(k): normalize_write_field_value(str(k), str(v))
-            for k, v in raw_values.items()
-            if k in TABLE_SCHEMAS[table] and v is not None and str(v).strip()
+
+        policy = RbacPolicyEngine.get_policy(principal.role)
+        allowed_col_set = {
+            c for c in policy.allowed_columns.get(table, ()) if c in TABLE_SCHEMAS[table]
         }
+        values: dict[str, str] = {}
+        for k, v in raw_values.items():
+            col_key = str(k).strip().lower()
+            if col_key not in allowed_col_set or v is None or not str(v).strip():
+                continue
+            if operation == "INSERT" and col_key in _AUTO_MANAGED_COLS:
+                continue
+            values[col_key] = normalize_write_field_value(col_key, str(v), table=table)
+
         if update_value:
             validate_no_foreign_tenant_references(update_value, principal.tenant_id)
         for v in values.values():
             validate_no_foreign_tenant_references(v, principal.tenant_id)
+
         if operation == "INSERT" and not values:
             raise GuardrailViolationError(
                 "Blocked by data-integrity guardrail: write prompt must include at least one "
@@ -473,18 +817,11 @@ class CopilotPlanner:
             if operation == "UPDATE" and update_column
             else values
         )
-        if not lookup_values and operation in ("DELETE", "UPDATE"):
-            fb_vals = self._fallback_parse_write(question).get("values") or {}
-            lookup_values = {k: v for k, v in fb_vals.items() if k != update_column}
-            for k, v in lookup_values.items():
-                values.setdefault(k, v)
 
         if operation in ("DELETE", "UPDATE") and lookup_values:
-            policy = RbacPolicyEngine.get_policy(principal.role)
             allowed_cols = [c for c in policy.allowed_columns.get(table, ()) if c in TABLE_SCHEMAS[table]]
             if allowed_cols:
                 cols_sql = ", ".join(allowed_cols)
-                code_cols = {"sku", "order_number", "po_number", "vendor_code"}
 
                 def _run_lookup(exact_codes: bool) -> list[dict[str, Any]]:
                     preds: list[str] = []
@@ -495,14 +832,23 @@ class CopilotPlanner:
                         p_name = f"p_{idx}"
                         col_type = TABLE_SCHEMAS[table][col]
                         if col_type.startswith("INT") or col_type.startswith("DECIMAL"):
+                            ok, typed_val = _bind_typed_lookup_param(col_type, raw_val)
+                            if not ok:
+                                return []
                             preds.append(f"{col} = :{p_name}")
-                            params[p_name] = raw_val
-                        elif exact_codes and col in code_cols:
-                            preds.append(f"LOWER({col}) = :{p_name}")
-                            params[p_name] = raw_val.lower()
+                            params[p_name] = typed_val
+                        elif col in _LOOKUP_CODE_COLS or exact_codes:
+                            if col in _LOOKUP_CODE_COLS:
+                                preds.append(f"LOWER({col}) = :{p_name}")
+                                params[p_name] = raw_val.lower()
+                            else:
+                                escaped = _LIKE_ESCAPE_RE.sub(r"!\1", raw_val.lower())
+                                preds.append(f"LOWER({col}) LIKE :{p_name} ESCAPE '!'")
+                                params[p_name] = f"%{escaped}%"
                         else:
-                            preds.append(f"LOWER({col}) LIKE :{p_name}")
-                            params[p_name] = f"%{raw_val.lower()}%"
+                            escaped = _LIKE_ESCAPE_RE.sub(r"!\1", raw_val.lower())
+                            preds.append(f"LOWER({col}) LIKE :{p_name} ESCAPE '!'")
+                            params[p_name] = f"%{escaped}%"
                     if not preds:
                         return []
                     sql = f"SELECT {cols_sql} FROM {table} WHERE {' AND '.join(preds)} LIMIT 10"
@@ -534,229 +880,18 @@ class CopilotPlanner:
 
     @staticmethod
     def _fallback_parse_write(question: str) -> dict[str, Any]:
-        q_lower = question.lower()
-        table = "vendors"
-        if re.search(r"\bsales(?:\s+orders?)?\b|\bSO-[A-Za-z0-9-]+\b|\bcustomer\b", question, re.I):
-            table = "sales_orders"
-        elif re.search(r"\bpurchase\s+orders?\b|\bPO-[A-Za-z0-9-]+\b|\bpos?\b", question, re.I):
-            table = "purchase_orders"
-        elif re.search(
-            r"\binventory(?:\s+items?)?\b|\bSKU-[A-Za-z0-9-]+\b|\bsku\b|\bstock\b|"
-            r"\breorder\s+level\b|\bquantity\s+on\s+hand\b|\bwarehouse\b|\bitem\b",
-            question,
-            re.I,
-        ):
-            table = "inventory_items"
-        elif re.search(r"\bvendors?\b|\bsuppliers?\b|\bV-[A-Za-z0-9-]+\b", question, re.I):
-            table = "vendors"
-        elif "unit cost" in q_lower or "unit_cost" in q_lower:
-            table = "inventory_items"
-        elif "unit price" in q_lower or "unit_price" in q_lower:
-            table = "inventory_items"
-
-        op = "INSERT"
-        if re.search(r"\b(?:update|set|change|modify|edit)\b", question, re.I):
-            op = "UPDATE"
-        elif re.search(r"\b(?:delete|remove)\b", question, re.I):
-            op = "DELETE"
-
-        values: dict[str, str] = {}
-        id_m = re.search(r"\bid\s*(?:is|=|:)?\s*(\d+)\b", question, re.I)
-        if id_m:
-            values["id"] = id_m.group(1)
-
-        if table == "vendors":
-            vcode_m = re.search(
-                r"\b(V-[A-Za-z0-9-]+)\b|\b(?:vendor\s+)?code\s*(?:is|=|:)?\s*([A-Za-z0-9_-]+)",
-                question,
-                re.I,
-            )
-            if vcode_m:
-                values["vendor_code"] = (vcode_m.group(1) or vcode_m.group(2)).strip()
-            email_m = re.search(
-                r"\b(?:contact\s+|e)?mail\s*(?:is|=|:)?\s*([^\s,]+@[^\s,]+)", question, re.I
-            )
-            if email_m:
-                values["contact_email"] = email_m.group(1).strip()
-            name_m = re.search(
-                r"\b(?:vendor\s+)?name\s*(?:is|=|:)?\s*(.+?)(?=\s*(?:,|\band\b|\bwhose\b|\bwith\b|\bwhere\b|\bupdate\b|\bset\b|\bchange\b|\bcontact\b|\bmail\b|\bemail\b|\bcountry\b|\bpayment\b|\bcode\b|\brating\b)|$)",
-                question,
-                re.I,
-            )
-            if name_m:
-                values["vendor_name"] = name_m.group(1).strip(" ,")
-            country_m = re.search(
-                r"\bcountry\s*(?:is|=|:)?\s*([A-Za-z][A-Za-z\s.-]{1,63}?)(?=\s*(?:,|\band\b|\bwhose\b|\bwith\b|\bwhere\b|\bvendor\b|\bcontact\b|\bmail\b|\bemail\b|\bpayment\b|\bcode\b|\brating\b)|$)",
-                question,
-                re.I,
-            )
-            if country_m:
-                values["country"] = country_m.group(1).strip(" ,")
-            terms_m = re.search(
-                r"\bpayment\s+(?:terms|method)\s*(?:is|=|:)?\s*([A-Za-z0-9_-]+)", question, re.I
-            )
-            if terms_m:
-                values["payment_terms"] = terms_m.group(1).strip()
-            rating_m = re.search(r"\brating\s*(?:is|=|:)?\s*(\d+(?:\.\d+)?)", question, re.I)
-            if rating_m:
-                values["rating"] = rating_m.group(1).strip()
-        elif table == "sales_orders":
-            so_m = re.search(
-                r"\b(SO-[A-Za-z0-9-]+)\b|\border(?:\s+number)?\s*(?:is|=|:)?\s*([A-Za-z0-9_-]+)",
-                question,
-                re.I,
-            )
-            if so_m:
-                values["order_number"] = (so_m.group(1) or so_m.group(2)).strip()
-            cust_m = re.search(
-                r"\bcustomer\s*(?:name)?\s*(?:is|=|:)?\s*(.+?)"
-                r"(?=\s*(?:,|\band\b|\bin\s+sales\b|\bupdate\b|\bset\b|\bchange\b|\bsku\b|\bquantity\b|\bqty\b|\bprice\b|\bstatus\b|\border\b)|$)",
-                question,
-                re.I,
-            )
-            if cust_m:
-                values["customer_name"] = cust_m.group(1).strip(" ,")
-            sku_m = re.search(
-                r"\b(SKU-[A-Za-z0-9-]+)\b|\bsku\s*(?:is|=|:)?\s*([A-Za-z0-9_-]+)", question, re.I
-            )
-            if sku_m:
-                values["sku"] = (sku_m.group(1) or sku_m.group(2)).strip()
-            qty_m = re.search(r"\b(?:quantity|qty)\s*(?:is|=|:)?\s*(\d+)", question, re.I)
-            if qty_m:
-                values["quantity"] = qty_m.group(1).strip()
-            price_m = re.search(r"\bunit\s*price\s*(?:is|=|:)?\s*(\d+(?:\.\d+)?)", question, re.I)
-            if price_m:
-                values["unit_price"] = price_m.group(1).strip()
-            tot_m = re.search(r"\btotal\s*amount\s*(?:is|=|:)?\s*(\d+(?:\.\d+)?)", question, re.I)
-            if tot_m:
-                values["total_amount"] = tot_m.group(1).strip()
-            st_m = re.search(r"\bstatus\s*(?:is|=|:)?\s*([A-Za-z_]+)", question, re.I)
-            if st_m:
-                values["status"] = st_m.group(1).strip()
-            dt_m = re.search(r"\border\s*date\s*(?:is|=|:)?\s*(\d{4}-\d{2}-\d{2})", question, re.I)
-            if dt_m:
-                values["order_date"] = dt_m.group(1).strip()
-        elif table == "purchase_orders":
-            po_m = re.search(
-                r"\b(PO-[A-Za-z0-9-]+)\b|\bpo(?:\s+number)?\s*(?:is|=|:)?\s*([A-Za-z0-9_-]+)",
-                question,
-                re.I,
-            )
-            if po_m:
-                values["po_number"] = (po_m.group(1) or po_m.group(2)).strip()
-            vid_m = re.search(r"\bvendor\s*id\s*(?:is|=|:)?\s*(\d+)", question, re.I)
-            if vid_m:
-                values["vendor_id"] = vid_m.group(1).strip()
-            sku_m = re.search(
-                r"\b(SKU-[A-Za-z0-9-]+)\b|\bsku\s*(?:is|=|:)?\s*([A-Za-z0-9_-]+)", question, re.I
-            )
-            if sku_m:
-                values["sku"] = (sku_m.group(1) or sku_m.group(2)).strip()
-            qty_m = re.search(r"\b(?:quantity|qty)\s*(?:is|=|:)?\s*(\d+)", question, re.I)
-            if qty_m:
-                values["quantity"] = qty_m.group(1).strip()
-            cost_m = re.search(r"\bunit\s*cost\s*(?:is|=|:)?\s*(\d+(?:\.\d+)?)", question, re.I)
-            if cost_m:
-                values["unit_cost"] = cost_m.group(1).strip()
-            tcost_m = re.search(r"\btotal\s*cost\s*(?:is|=|:)?\s*(\d+(?:\.\d+)?)", question, re.I)
-            if tcost_m:
-                values["total_cost"] = tcost_m.group(1).strip()
-            st_m = re.search(r"\bstatus\s*(?:is|=|:)?\s*([A-Za-z_]+)", question, re.I)
-            if st_m:
-                values["status"] = st_m.group(1).strip()
-            edt_m = re.search(r"\bexpected\s*date\s*(?:is|=|:)?\s*(\d{4}-\d{2}-\d{2})", question, re.I)
-            if edt_m:
-                values["expected_date"] = edt_m.group(1).strip()
-        elif table == "inventory_items":
-            sku_m = re.search(
-                r"\b(SKU-[A-Za-z0-9-]+)\b|\bsku\s*(?:is|=|:)?\s*([A-Za-z0-9_-]+)", question, re.I
-            )
-            if sku_m:
-                values["sku"] = (sku_m.group(1) or sku_m.group(2)).strip()
-            item_m = re.search(
-                r"\bitem\s*(?:name)?\s*(?:is|=|:)?\s*(.+?)(?=\s*(?:,|\band\b|\bupdate\b|\bset\b|\bchange\b|\bsku\b|\bcategory\b|\bquantity\b|\bqty\b|\breorder\b|\bunit\b|\bwarehouse\b)|$)",
-                question,
-                re.I,
-            )
-            if item_m:
-                values["item_name"] = item_m.group(1).strip(" ,")
-            cat_m = re.search(r"\bcategory\s*(?:is|=|:)?\s*([A-Za-z0-9_-]+)", question, re.I)
-            if cat_m:
-                values["category"] = cat_m.group(1).strip()
-            qoh_m = re.search(
-                r"\b(?:quantity\s*on\s*hand|qty|quantity)\s*(?:is|=|:)?\s*(\d+)", question, re.I
-            )
-            if qoh_m:
-                values["quantity_on_hand"] = qoh_m.group(1).strip()
-            ro_m = re.search(r"\breorder\s*level\s*(?:is|=|:)?\s*(\d+)", question, re.I)
-            if ro_m:
-                values["reorder_level"] = ro_m.group(1).strip()
-            ucost_m = re.search(r"\bunit\s*cost\s*(?:is|=|:)?\s*(\d+(?:\.\d+)?)", question, re.I)
-            if ucost_m:
-                values["unit_cost"] = ucost_m.group(1).strip()
-            uprice_m = re.search(r"\bunit\s*price\s*(?:is|=|:)?\s*(\d+(?:\.\d+)?)", question, re.I)
-            if uprice_m:
-                values["unit_price"] = uprice_m.group(1).strip()
-            wh_m = re.search(
-                r"\bwarehouse(?:\s*location)?\s*(?:is|=|:)?\s*([A-Za-z0-9_-]+)", question, re.I
-            )
-            if wh_m:
-                values["warehouse_location"] = wh_m.group(1).strip()
+        table = _detect_write_table(question)
+        op = _detect_write_operation(question)
+        values = _extract_fallback_fields(table, op, question)
 
         update_column = ""
         update_value = ""
         if op == "UPDATE":
-            col_aliases = {
-                "unit cost": "unit_cost",
-                "unit_cost": "unit_cost",
-                "unit price": "unit_price",
-                "unit_price": "unit_price",
-                "quantity on hand": "quantity_on_hand",
-                "quantity_on_hand": "quantity_on_hand",
-                "stock": "quantity_on_hand",
-                "reorder level": "reorder_level",
-                "reorder_level": "reorder_level",
-                "warehouse location": "warehouse_location",
-                "warehouse_location": "warehouse_location",
-                "warehouse": "warehouse_location",
-                "payment terms": "payment_terms",
-                "payment_terms": "payment_terms",
-                "payment method": "payment_terms",
-                "contact email": "contact_email",
-                "contact_email": "contact_email",
-                "email": "contact_email",
-                "mail": "contact_email",
-                "total amount": "total_amount",
-                "total_amount": "total_amount",
-                "total cost": "total_cost",
-                "total_cost": "total_cost",
-                "expected date": "expected_date",
-                "expected_date": "expected_date",
-                "order date": "order_date",
-                "order_date": "order_date",
-                "vendor name": "vendor_name",
-                "vendor_name": "vendor_name",
-                "customer name": "customer_name",
-                "customer_name": "customer_name",
-                "item name": "item_name",
-                "item_name": "item_name",
-                "rating": "rating",
-                "status": "status",
-                "quantity": "quantity",
-                "qty": "quantity",
-                "country": "country",
-                "category": "category",
-            }
-            alias_pattern = "|".join(sorted((re.escape(k) for k in col_aliases), key=len, reverse=True))
-            upd_m = re.search(
-                rf"\b(?:update|set|change|modify|edit)\b(?:\s+\w+){{0,2}}?\s+({alias_pattern})\s*(?:value|to|as|is|=)?\s*([^\s,;]+(?:\s+[^\s,;]+)*?)(?=\s*(?:,|\bwhere\b)|$)",
-                question,
-                re.I,
-            )
+            upd_m = _UPDATE_TARGET_RE.search(question)
             if upd_m:
                 raw_col = re.sub(r"\s+", " ", upd_m.group(1).strip().lower())
-                mapped = col_aliases.get(raw_col, "")
-                if mapped:
+                mapped = _COL_ALIASES.get(raw_col, "")
+                if mapped and mapped in TABLE_SCHEMAS[table] and mapped not in _AUTO_MANAGED_COLS:
                     update_column = mapped
                     update_value = upd_m.group(2).strip(" ,")
                     values.pop(update_column, None)

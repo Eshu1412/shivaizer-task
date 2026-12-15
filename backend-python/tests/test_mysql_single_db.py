@@ -70,3 +70,17 @@ def test_ast_validator_still_blocks_direct_prefixed_table_access() -> None:
         validate_and_compile_sql("SELECT sku FROM beta_inventory_items LIMIT 5", "ADMIN")
     with pytest.raises((SqlValidationError, RbacAuthorizationError)):
         validate_and_compile_sql("SELECT sku FROM alpha_inventory_items LIMIT 5", "ADMIN")
+
+
+def test_rewrite_sql_handles_write_table_qualifiers_and_blocks_control_tables() -> None:
+    rewritten = rewrite_sql_for_prefixed_tenant(
+        "UPDATE vendors SET rating = 4.5 WHERE vendors.id = 1",
+        "tenant_alpha",
+    )
+    assert "UPDATE alpha_vendors " in rewritten
+    assert "alpha_vendors.id" in rewritten
+
+    with pytest.raises(ValueError):
+        rewrite_sql_for_prefixed_tenant("SELECT username FROM users", "tenant_alpha")
+    with pytest.raises(ValueError):
+        rewrite_sql_for_prefixed_tenant("SHOW TABLES", "tenant_alpha")

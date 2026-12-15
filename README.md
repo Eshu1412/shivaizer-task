@@ -10,7 +10,7 @@ Multi-tenant ERP AI Copilot prototype enabling authenticated users across isolat
 | :--- | :--- | :--- |
 | `schema.sql` | [db/schema.sql](db/schema.sql) | Multi-DB MySQL 8.0 schema (`shivaizer_control`, `shivaizer_tenant_alpha`, `shivaizer_tenant_beta`) + `copilot_ro_*` `SELECT`-only grants |
 | `seed_data.sql` | [db/seed_data.sql](db/seed_data.sql) | 2 tenants, 8 users across 4 roles (`ADMIN`, `SALES`, `PURCHASE`, `VIEWER`), 25 distinct rows per table per tenant |
-| `test_scenarios.md` | [docs/test_scenarios.md](docs/test_scenarios.md) | Tenant isolation, RBAC read/write, field validation, and SQL/prompt-injection test matrix + captured `ruff`, `pytest` (`83/83`), and Angular build output |
+| `test_scenarios.md` | [docs/test_scenarios.md](docs/test_scenarios.md) | Tenant isolation, RBAC read/write, field validation/autocorrect, and SQL/prompt-injection test matrix + captured `ruff`, `pytest` (`105/105`), and Angular build output |
 | `candidate_instructions.md` | [docs/candidate_instructions.md](docs/candidate_instructions.md) | Requirements compliance matrix, security architecture, Spring Boot compatibility note, and deployment assumptions |
 | `README.md` | [README.md](README.md) | Setup instructions (local + Docker Compose), demo credentials, verification commands, and Option A/B submission notes |
 | Backend Source & Tests | [backend-python/](backend-python/) | FastAPI API, JWT auth, Tenant DB Router, RBAC Engine, AI Copilot, `sqlglot` AST validator, SQLite bootstrapper, `pytest` suite |
@@ -28,9 +28,9 @@ FastAPI Backend (:8000)
    ├─ RBAC Policy Engine (app/rbac/policy.py) ── Table, column (unit_cost/unit_price), tool & write allowlists
    ├─ AI Copilot Engine (app/copilot)
    │     ├─ guardrails.py       ── Prompt-injection, synthetic write & cross-tenant/secret checks
-   │     ├─ planner.py          ── mock / openai_compat query & normalized write-intent parsing (/query, /parse-write)
-   │     ├─ field_validation.py ── Domain & case-sensitivity validation + Copilot value normalization (all 4 tables)
-   │     └─ sql_validator.py    ── Lexical per-Select & RBAC INSERT/UPDATE/DELETE sqlglot AST checks
+   │     ├─ planner.py          ── mock / openai_compat query & autocorrected write parsing (/query, /parse-write)
+   │     ├─ field_validation.py ── Domain/case validation + table-aware Copilot autocorrect across all 4 tables
+   │     └─ sql_validator.py    ── Lexical per-Select & RBAC write AST checks (tautology/cross-tenant guards)
    └─ TenantDatabaseRouter (app/db/tenant_router.py)
          ├─ DB_MODE=mysql  ── copilot_ro_alpha -> shivaizer_tenant_alpha / copilot_ro_beta -> shivaizer_tenant_beta (plus tenant write execution)
          └─ DB_MODE=sqlite ── isolated read-only URIs (?mode=ro) for reads & isolated tenant DB files for RBAC writes
@@ -112,13 +112,14 @@ All 8 accounts are available in the login screen's **Demo Sandbox Accounts** qui
 
 **Windows PowerShell:**
 ```powershell
-# Backend lint & tests (83 tests)
+# Backend lint & tests (105 tests)
 cd backend-python
 .\.venv\Scripts\ruff.exe check app tests
-.\.venv\Scripts\pytest.exe -v
+.\.venv\Scripts\python.exe -m pytest -v
 
-# Frontend production build
+# Frontend type-check & production build
 cd ..\frontend-angular
+npx.cmd tsc -p tsconfig.app.json --noEmit
 npm.cmd run build
 ```
 
@@ -161,8 +162,8 @@ Sign in as `beta_admin` and run **Low Stock Alert**. Only Beacon Logistics (`SKU
 
 ![Step 5 — Beta Admin Cross-Tenant Isolation and Audit Logs](docs/screenshots/05-beta-admin-audit.png)
 
-### Step 6: Role-Scoped SQL Writes & Validated Form Prefill
-Roles with write access (`ADMIN`, `SALES`, `PURCHASE`) display Read/Write operation badges (`I/U/D` or `I/U`) in the sidebar and expose the **Write Data (RBAC SQL)** panel (`INSERT`, `UPDATE`, `DELETE` per permitted table). Natural-language write prompts (e.g., adding a vendor or updating order status/item cost) route to `/api/copilot/parse-write`, normalize casing cleanly (such as uppercase codes/payment terms/statuses and lowercase email), flag missing or invalid fields inline, and execute only after client-side and backend AST/domain validation against `/api/copilot/write`.
+### Step 6: Role-Scoped SQL Writes, Autocorrect & Validated Form Prefill
+Roles with write access (`ADMIN`, `SALES`, `PURCHASE`) display Read/Write operation badges (`I/U/D` or `I/U`) in the sidebar and expose the **Write Data (RBAC SQL)** panel (`INSERT`, `UPDATE`, `DELETE` per permitted table). Natural-language write prompts route to `/api/copilot/parse-write`, autocorrect informal/misspelled values before filling out fields (e.g., `confirm` -> `CONFIRMED`, `recieved` -> `RECEIVED`, `v 800` -> `V-800`, `cash on delivery` -> `COD`, `15-12-2026` / `today` -> `YYYY-MM-DD`, `indai` -> `India`, `Info@Gmial.com` -> `info@gmail.com`), flag missing or invalid manual inputs inline, and enforce backend tenant-isolation, tautology, and AST/domain validation against `/api/copilot/write`.
 
 ## Submission Packaging Checklist (Option A)
 When creating a clean source repository or ZIP archive for submission, **include**:
