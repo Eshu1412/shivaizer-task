@@ -2,13 +2,12 @@ import { CommonModule } from '@angular/common';
 import { Component, ElementRef, input, output, signal, viewChild } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { DemoAccount } from '../../models';
-import { BentoShowcaseComponent } from './bento-showcase.component';
 import { MethodologyFooterComponent } from './methodology-footer.component';
 
 @Component({
   selector: 'app-login-view',
   standalone: true,
-  imports: [CommonModule, FormsModule, BentoShowcaseComponent, MethodologyFooterComponent],
+  imports: [CommonModule, FormsModule, MethodologyFooterComponent],
   templateUrl: './login-view.component.html',
   styleUrl: './login-view.component.css',
 })

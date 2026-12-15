@@ -17,22 +17,14 @@ import { Component, output } from '@angular/core';
       <div class="footer-bottom">
         <div class="footer-links">
           <a href="#hero">Tenant Isolation</a>
-          <a href="#bento">RBAC Policy</a>
-          <a href="#bento">AST Rules</a>
+          <a href="#hero">RBAC Policy</a>
+          <a href="#hero">AST Rules</a>
         </div>
 
         <div class="footer-socials" aria-label="Architecture links">
           <a href="#hero" class="hollow-circle" aria-label="Security Shield Overview">
             <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
               <path d="M12 2L3 7v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V7l-9-5z" />
-            </svg>
-          </a>
-          <a href="#bento" class="hollow-circle" aria-label="Enforcement Matrix">
-            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
-              <rect x="3" y="3" width="7" height="7" rx="1.5" />
-              <rect x="14" y="3" width="7" height="7" rx="1.5" />
-              <rect x="3" y="14" width="7" height="7" rx="1.5" />
-              <rect x="14" y="14" width="7" height="7" rx="1.5" />
             </svg>
           </a>
           <a href="#footer" class="hollow-circle" aria-label="Workspace Sign In">

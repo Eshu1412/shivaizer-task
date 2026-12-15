@@ -1459,3 +1459,21 @@ def test_write_nan_inf_underscore_and_like_wildcard_escape(client: TestClient) -
         headers=sales_h,
     )
     assert forbidden_resp.status_code == 403
+
+
+def test_parse_write_table_prefixed_row_id_populates_where_clause(client: TestClient) -> None:
+    admin_h = login_and_get_headers(client, "alpha_admin")
+    resp = client.post(
+        "/api/copilot/parse-write",
+        json={"question": "change vendor id=4 rating to 4"},
+        headers=admin_h,
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["table"] == "vendors"
+    assert body["operation"] == "UPDATE"
+    assert body["update_column"] == "rating"
+    assert body["update_value"] == "4"
+    assert body["where_clause"] == "id = 4"
+    assert len(body["matches"]) == 1
+    assert body["matches"][0]["id"] == 4

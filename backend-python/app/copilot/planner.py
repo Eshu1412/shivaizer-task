@@ -78,7 +78,7 @@ _STOP_LOOKAHEAD = (
 )
 _CONN_GUARD = (
     r"(?!(?:whose|where|with|for|in|is|as|details?|records?|data|"
-    r"(?:v|so|po|sku)-[a-z0-9-]+)\b)"
+    r"id\s*(?:is|=|:|\d)|(?:v|so|po|sku)-[a-z0-9-]+)\b)"
 )
 _CODE_CONN_GUARD = r"(?!(?:whose|where|with|for|in|is|as|details?|records?|data)\b)"
 _SEP = r"(?:\s*(?:is|=|:)\s*|\s+)"
@@ -89,9 +89,15 @@ _CODE_VAL_PAT = (
 
 _ID_RE = re.compile(
     r"(?<!\bvendor\s)(?<!\border\s)(?<!\btenant\s)(?<!\bcustomer\s)(?<!\buser\s)(?<!\bpo\s)"
-    r"\bid\s*(?:is|=|:)?\s*(\d+)\b",
+    r"\bid\s*(?:is|=|:)?\s*#?(\d+)\b",
     re.I,
 )
+_TABLE_ROW_ID_RE: dict[str, re.Pattern[str]] = {
+    "vendors": re.compile(r"\b(?:vendor|vender)\s+id\s*(?:is|=|:)?\s*#?(\d+)\b", re.I),
+    "sales_orders": re.compile(r"\b(?:sales[\s_]+)?order\s+id\s*(?:is|=|:)?\s*#?(\d+)\b", re.I),
+    "purchase_orders": re.compile(r"\b(?:po|purchase[\s_]+order)\s+id\s*(?:is|=|:)?\s*#?(\d+)\b", re.I),
+    "inventory_items": re.compile(r"\b(?:inventory|item)\s+id\s*(?:is|=|:)?\s*#?(\d+)\b", re.I),
+}
 _VCODE_LABEL_RE = re.compile(rf"\b(?:vendor|vender)[\s_]*code{_SEP}{_CODE_CONN_GUARD}{_CODE_VAL_PAT}", re.I)
 _VCODE_BARE_RE = re.compile(rf"\b(V-[A-Za-z0-9-]+)\b|\bcode\s*(?:is|=|:)\s*{_CODE_VAL_PAT}", re.I)
 _EMAIL_EXTRACT_RE = re.compile(
@@ -282,7 +288,8 @@ def _detect_write_operation(question: str) -> str:
 def _extract_fallback_fields(table: str, op: str, question: str) -> dict[str, str]:
     values: dict[str, str] = {}
     if op != "INSERT":
-        id_val = _pick_group(_ID_RE.search(question))
+        table_id_re = _TABLE_ROW_ID_RE.get(table)
+        id_val = _first_match(question, *([table_id_re, _ID_RE] if table_id_re else [_ID_RE]))
         if id_val:
             values["id"] = id_val
 
@@ -768,6 +775,8 @@ class CopilotPlanner:
 
         llm_vals = parsed.get("values")
         raw_values: dict[str, Any] = dict(llm_vals) if isinstance(llm_vals, dict) else {}
+        if table == "vendors" and operation in ("UPDATE", "DELETE") and "vendor_id" in raw_values:
+            raw_values.setdefault("id", raw_values.pop("vendor_id"))
         if fb.get("table") == table and isinstance(fb.get("values"), dict):
             for fb_k, fb_v in fb["values"].items():
                 if fb_k != update_column and not str(raw_values.get(fb_k) or "").strip():
