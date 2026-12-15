@@ -153,3 +153,40 @@ def test_guardrails_scan_result_rows_for_cross_tenant_or_secret_leaks() -> None:
         sanitize_copilot_output("Summary ok", [{"note": "OPENAI_API_KEY=sk-123"}], "tenant_alpha")
     with pytest.raises(GuardrailViolationError):
         sanitize_copilot_output("Summary with sk-testsecret1234567890", [], "tenant_alpha")
+
+
+def test_seeded_recent_three_weeks_and_today_data_for_both_tenants(client: TestClient) -> None:
+    from datetime import date, timedelta
+
+    today_iso = date.today().isoformat()
+    three_weeks_ago_iso = (date.today() - timedelta(days=21)).isoformat()
+
+    for username, sku_prefix, po_prefix in (
+        ("alpha_admin", "SKU-A-", "PO-A-"),
+        ("beta_admin", "SKU-B-", "PO-B-"),
+    ):
+        headers = login_and_get_headers(client, username)
+        today_sales = client.post(
+            "/api/copilot/query",
+            json={"question": "show today sales"},
+            headers=headers,
+        )
+        assert today_sales.status_code == 200, today_sales.text
+        sales_rows = today_sales.json()["rows"]
+        assert len(sales_rows) >= 2
+        assert all(r["order_date"] == today_iso and r["sku"].startswith(sku_prefix) for r in sales_rows)
+
+        recent_pos = client.post(
+            "/api/copilot/query",
+            json={
+                "question": (
+                    "SELECT po_number, expected_date FROM purchase_orders "
+                    f"WHERE expected_date BETWEEN '{three_weeks_ago_iso}' AND '{today_iso}' LIMIT 50"
+                )
+            },
+            headers=headers,
+        )
+        assert recent_pos.status_code == 200, recent_pos.text
+        po_rows = recent_pos.json()["rows"]
+        assert len(po_rows) >= 23
+        assert any(r["expected_date"] == today_iso and r["po_number"].startswith(po_prefix) for r in po_rows)

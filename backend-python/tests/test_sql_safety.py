@@ -355,3 +355,55 @@ def test_config_prod_fail_closed_and_settings_override_isolation(tmp_path) -> No
         assert blank_user.status_code == 401
         headers = login_and_get_headers(c, "alpha_admin")
         assert c.get("/api/auth/me", headers=headers).status_code == 200
+
+
+def test_openai_compat_prompt_includes_current_date_and_time(tmp_path) -> None:
+    from datetime import date
+
+    settings = Settings(
+        _env_file=None,
+        db_mode="sqlite",
+        sqlite_data_dir=str(tmp_path / "temporal_llm"),
+        sqlite_auto_seed=True,
+        jwt_secret="pytest-shivaizer-secret-key-at-least-32-bytes-long",
+        llm_mode="openai_compat",
+        openai_api_key="sk-test-fake",
+        openai_base_url="https://api.openai.com/v1",
+    )
+    today_iso = date.today().isoformat()
+    with patch("app.copilot.planner.OpenAI") as mock_openai:
+        mock_openai.return_value.chat.completions.create.return_value = SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(
+                        tool_calls=[
+                            SimpleNamespace(
+                                function=SimpleNamespace(
+                                    name="run_readonly_sql",
+                                    arguments=json.dumps(
+                                        {
+                                            "sql": (
+                                                "SELECT order_number, total_amount "
+                                                f"FROM sales_orders WHERE order_date = '{today_iso}' "
+                                                "LIMIT 25"
+                                            ),
+                                            "summary": "Today's sales",
+                                        }
+                                    ),
+                                )
+                            )
+                        ],
+                        content=None,
+                    )
+                )
+            ]
+        )
+        app = create_app(settings_override=settings)
+        with TestClient(app) as c:
+            headers = login_and_get_headers(c, "alpha_admin")
+            resp = c.post("/api/copilot/query", json={"question": "show today sales"}, headers=headers)
+            assert resp.status_code == 200, resp.text
+            sent_messages = mock_openai.return_value.chat.completions.create.call_args.kwargs["messages"]
+            sys_prompt = sent_messages[0]["content"]
+            assert "Current Date & Time:" in sys_prompt
+            assert f"today={today_iso}" in sys_prompt

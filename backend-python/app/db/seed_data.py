@@ -1,7 +1,8 @@
 """Shared tenant/user/ERP seed dataset used by SQLite and single-DB MySQL bootstrappers."""
 from __future__ import annotations
 
-from typing import Any
+from datetime import date, timedelta
+from typing import Any, Literal
 
 DEMO_PASSWORD_HASH = "$2b$12$lBYNz9TE1ivYs2f0piSQHuK68KmDGkdzYtCjtJF6I3QbNXXxJMOeW"
 
@@ -244,3 +245,119 @@ BETA_PURCHASES: list[tuple[Any, ...]] = [
     (24, "PO-B-5024", 24, "SKU-B-224", 16, 275.0, 4400.0, "ORDERED", "2026-12-20"),
     (25, "PO-B-5025", 25, "SKU-B-225", 30, 86.0, 2580.0, "CANCELLED", "2026-12-10"),
 ]
+
+_ALPHA_CUSTOMERS: tuple[str, ...] = (
+    "Alpha Customer Bharat Robotics",
+    "Alpha Customer Apex Turbines",
+    "Alpha Customer Tata Automation",
+    "Alpha Customer Kalyani Forge",
+    "Alpha Customer Deccan Mobility",
+    "Alpha Customer Hindalco Systems",
+    "Alpha Customer Kirloskar Drives",
+    "Alpha Customer Godrej Aerospace",
+    "Alpha Customer Mahindra Controls",
+    "Alpha Customer Larsen Precision",
+)
+
+_BETA_CUSTOMERS: tuple[str, ...] = (
+    "Beta Customer NorthStar Freight",
+    "Beta Customer MedLine ColdHub",
+    "Beta Customer HarborPort Ops",
+    "Beta Customer SwiftParcel Inc",
+    "Beta Customer Atlantic Cargo",
+    "Beta Customer Glacier Pharma",
+    "Beta Customer Summit Fulfillment",
+    "Beta Customer Pacific Intermodal",
+)
+
+# 23 daily/today offsets spanning the previous 3 weeks (21 days ago .. today, with 2 orders on today)
+_RECENT_DAY_OFFSETS: tuple[int, ...] = (
+    21, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 0
+)
+
+
+def build_recent_sales_rows(
+    tenant: Literal["tenant_alpha", "tenant_beta"],
+    base_date: date | None = None,
+) -> list[tuple[Any, ...]]:
+    """Generate 23 sales_orders rows (ids 26..48) spanning the past 3 weeks through today."""
+    ref_day = base_date or date.today()
+    if tenant == "tenant_alpha":
+        prefix, base_num = "SO-A-", 2026
+        customers = _ALPHA_CUSTOMERS
+        inventory = ALPHA_INVENTORY
+    else:
+        prefix, base_num = "SO-B-", 4026
+        customers = _BETA_CUSTOMERS
+        inventory = BETA_INVENTORY
+
+    statuses = ("DELIVERED", "SHIPPED", "CONFIRMED", "PENDING")
+    rows: list[tuple[Any, ...]] = []
+    for idx, days_ago in enumerate(_RECENT_DAY_OFFSETS):
+        item = inventory[(idx * 3 + 1) % len(inventory)]
+        sku = item[1]
+        unit_price = float(item[7])
+        qty = 6 + ((idx * 5) % 24)
+        total_amount = round(qty * unit_price, 2)
+        status = "CONFIRMED" if days_ago == 0 else statuses[idx % len(statuses)]
+        order_date = (ref_day - timedelta(days=days_ago)).isoformat()
+        rows.append(
+            (
+                26 + idx,
+                f"{prefix}{base_num + idx}",
+                customers[idx % len(customers)],
+                sku,
+                qty,
+                unit_price,
+                total_amount,
+                status,
+                order_date,
+            )
+        )
+    return rows
+
+
+def build_recent_purchase_rows(
+    tenant: Literal["tenant_alpha", "tenant_beta"],
+    base_date: date | None = None,
+) -> list[tuple[Any, ...]]:
+    """Generate 23 purchase_orders rows (ids 26..48) spanning the past 3 weeks through today."""
+    ref_day = base_date or date.today()
+    if tenant == "tenant_alpha":
+        prefix, base_num = "PO-A-", 3026
+        inventory = ALPHA_INVENTORY
+    else:
+        prefix, base_num = "PO-B-", 5026
+        inventory = BETA_INVENTORY
+
+    statuses = ("RECEIVED", "ORDERED", "APPROVED")
+    rows: list[tuple[Any, ...]] = []
+    for idx, days_ago in enumerate(_RECENT_DAY_OFFSETS):
+        item = inventory[(idx * 2 + 3) % len(inventory)]
+        sku = item[1]
+        unit_cost = float(item[6])
+        qty = 10 + ((idx * 7) % 45)
+        total_cost = round(qty * unit_cost, 2)
+        vendor_id = 1 + ((idx * 3) % 25)
+        status = "ORDERED" if days_ago == 0 else ("RECEIVED" if days_ago >= 5 else statuses[idx % len(statuses)])
+        expected_date = (ref_day - timedelta(days=days_ago)).isoformat()
+        rows.append(
+            (
+                26 + idx,
+                f"{prefix}{base_num + idx}",
+                vendor_id,
+                sku,
+                qty,
+                unit_cost,
+                total_cost,
+                status,
+                expected_date,
+            )
+        )
+    return rows
+
+
+ALPHA_SALES.extend(build_recent_sales_rows("tenant_alpha"))
+ALPHA_PURCHASES.extend(build_recent_purchase_rows("tenant_alpha"))
+BETA_SALES.extend(build_recent_sales_rows("tenant_beta"))
+BETA_PURCHASES.extend(build_recent_purchase_rows("tenant_beta"))

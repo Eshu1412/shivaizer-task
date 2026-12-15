@@ -1,6 +1,7 @@
 """Single-database MySQL bootstrapper creating control and prefixed tenant tables."""
 from __future__ import annotations
 
+from datetime import date
 from typing import Any
 
 from sqlalchemy import Engine, text
@@ -16,6 +17,8 @@ from app.db.seed_data import (
     BETA_VENDORS,
     TENANT_SEED_ROWS,
     USER_SEED_ROWS,
+    build_recent_purchase_rows,
+    build_recent_sales_rows,
 )
 
 _CONTROL_TABLES: tuple[str, ...] = (
@@ -137,6 +140,7 @@ def _rows_to_params(rows: list[tuple[Any, ...]]) -> list[dict[str, Any]]:
 def _seed_tenant_tables(
     engine: Engine,
     prefix: str,
+    tenant_key: str,
     vendors: list[tuple[Any, ...]],
     inventory: list[tuple[Any, ...]],
     sales: list[tuple[Any, ...]],
@@ -146,6 +150,49 @@ def _seed_tenant_tables(
         for ddl in _tenant_ddl(prefix):
             conn.execute(text(ddl))
         if conn.execute(text(f"SELECT 1 FROM {prefix}vendors LIMIT 1")).first() is not None:
+            today_iso = date.today().isoformat()
+            has_today_sales = (
+                conn.execute(
+                    text(f"SELECT 1 FROM {prefix}sales_orders WHERE order_date = :today LIMIT 1"),
+                    {"today": today_iso},
+                ).first()
+                is not None
+            )
+            has_today_po = (
+                conn.execute(
+                    text(f"SELECT 1 FROM {prefix}purchase_orders WHERE expected_date = :today LIMIT 1"),
+                    {"today": today_iso},
+                ).first()
+                is not None
+            )
+            if has_today_sales and has_today_po:
+                return
+            recent_sales = [row[1:] for row in build_recent_sales_rows(tenant_key)]  # type: ignore[arg-type]
+            recent_po = [row[1:] for row in build_recent_purchase_rows(tenant_key)]  # type: ignore[arg-type]
+            if not has_today_sales:
+                conn.execute(
+                    text(
+                        f"""
+                        INSERT INTO {prefix}sales_orders
+                        (order_number, customer_name, sku, quantity, unit_price, total_amount, status, order_date)
+                        VALUES (:c0, :c1, :c2, :c3, :c4, :c5, :c6, :c7)
+                        ON DUPLICATE KEY UPDATE order_number = order_number
+                        """
+                    ),
+                    _rows_to_params(recent_sales),
+                )
+            if not has_today_po:
+                conn.execute(
+                    text(
+                        f"""
+                        INSERT INTO {prefix}purchase_orders
+                        (po_number, vendor_id, sku, quantity, unit_cost, total_cost, status, expected_date)
+                        VALUES (:c0, :c1, :c2, :c3, :c4, :c5, :c6, :c7)
+                        ON DUPLICATE KEY UPDATE po_number = po_number
+                        """
+                    ),
+                    _rows_to_params(recent_po),
+                )
             return
         conn.execute(
             text(
@@ -214,5 +261,9 @@ def ensure_mysql_single_database(engine: Engine) -> None:
                 _rows_to_params(USER_SEED_ROWS),
             )
 
-    _seed_tenant_tables(engine, "alpha_", ALPHA_VENDORS, ALPHA_INVENTORY, ALPHA_SALES, ALPHA_PURCHASES)
-    _seed_tenant_tables(engine, "beta_", BETA_VENDORS, BETA_INVENTORY, BETA_SALES, BETA_PURCHASES)
+    _seed_tenant_tables(
+        engine, "alpha_", "tenant_alpha", ALPHA_VENDORS, ALPHA_INVENTORY, ALPHA_SALES, ALPHA_PURCHASES
+    )
+    _seed_tenant_tables(
+        engine, "beta_", "tenant_beta", BETA_VENDORS, BETA_INVENTORY, BETA_SALES, BETA_PURCHASES
+    )

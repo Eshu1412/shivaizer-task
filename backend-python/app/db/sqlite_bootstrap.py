@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import sqlite3
 from contextlib import closing
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +18,8 @@ from app.db.seed_data import (
     BETA_VENDORS,
     TENANT_SEED_ROWS,
     USER_SEED_ROWS,
+    build_recent_purchase_rows,
+    build_recent_sales_rows,
 )
 
 _CONTROL_DDL = """
@@ -141,6 +144,7 @@ def _seed_control(path: Path) -> None:
 
 def _seed_tenant(
     path: Path,
+    tenant_key: str,
     vendors: list[tuple[Any, ...]],
     inventory: list[tuple[Any, ...]],
     sales: list[tuple[Any, ...]],
@@ -150,6 +154,42 @@ def _seed_tenant(
         conn.executescript(_TENANT_DDL)
         conn.execute("PRAGMA foreign_keys = ON")
         if conn.execute("SELECT 1 FROM vendors LIMIT 1").fetchone() is not None:
+            today_iso = date.today().isoformat()
+            has_today_sales = (
+                conn.execute(
+                    "SELECT 1 FROM sales_orders WHERE order_date = ? LIMIT 1", (today_iso,)
+                ).fetchone()
+                is not None
+            )
+            has_today_po = (
+                conn.execute(
+                    "SELECT 1 FROM purchase_orders WHERE expected_date = ? LIMIT 1", (today_iso,)
+                ).fetchone()
+                is not None
+            )
+            if has_today_sales and has_today_po:
+                return
+            recent_sales = [row[1:] for row in build_recent_sales_rows(tenant_key)]  # type: ignore[arg-type]
+            recent_po = [row[1:] for row in build_recent_purchase_rows(tenant_key)]  # type: ignore[arg-type]
+            with conn:
+                if not has_today_sales:
+                    conn.executemany(
+                        """
+                        INSERT OR IGNORE INTO sales_orders
+                        (order_number, customer_name, sku, quantity, unit_price, total_amount, status, order_date)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        recent_sales,
+                    )
+                if not has_today_po:
+                    conn.executemany(
+                        """
+                        INSERT OR IGNORE INTO purchase_orders
+                        (po_number, vendor_id, sku, quantity, unit_cost, total_cost, status, expected_date)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        recent_po,
+                    )
             return
         with conn:
             conn.executemany(
@@ -187,7 +227,7 @@ def _seed_tenant(
 
 
 def ensure_sqlite_databases(control_path: Path, alpha_path: Path, beta_path: Path) -> None:
-    """Create and idempotently seed the 3 isolated SQLite database files (25 rows/table/tenant)."""
+    """Create and idempotently seed the 3 isolated SQLite database files."""
     _seed_control(control_path)
-    _seed_tenant(alpha_path, ALPHA_VENDORS, ALPHA_INVENTORY, ALPHA_SALES, ALPHA_PURCHASES)
-    _seed_tenant(beta_path, BETA_VENDORS, BETA_INVENTORY, BETA_SALES, BETA_PURCHASES)
+    _seed_tenant(alpha_path, "tenant_alpha", ALPHA_VENDORS, ALPHA_INVENTORY, ALPHA_SALES, ALPHA_PURCHASES)
+    _seed_tenant(beta_path, "tenant_beta", BETA_VENDORS, BETA_INVENTORY, BETA_SALES, BETA_PURCHASES)
